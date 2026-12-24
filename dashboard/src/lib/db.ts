@@ -26,6 +26,10 @@ export type AccountRow = {
   new_guard_follows: number;
   new_guard_done: number;
   new_guard_until: string | null;
+  onboarded: number;
+  follow_ready_at: string | null;
+  follow_auto_started: number;
+  ps_confirmed_at: string | null;
   tasks_completed: number;
   last_task_at: string | null;
   cooldown_until: string | null;
@@ -167,6 +171,10 @@ function migrate(database: Database.Database) {
       new_guard_follows INTEGER NOT NULL DEFAULT 0,
       new_guard_done INTEGER NOT NULL DEFAULT 1,
       new_guard_until TEXT,
+      onboarded INTEGER NOT NULL DEFAULT 0,
+      follow_ready_at TEXT,
+      follow_auto_started INTEGER NOT NULL DEFAULT 0,
+      ps_confirmed_at TEXT,
       tasks_completed INTEGER NOT NULL DEFAULT 0,
       last_task_at TEXT,
       cooldown_until TEXT,
@@ -268,6 +276,23 @@ function migrate(database: Database.Database) {
       decided_at TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS onboarding_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER,
+      vm_slug TEXT NOT NULL,
+      user_data_dir TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      context_id TEXT NOT NULL DEFAULT '',
+      known_contexts TEXT NOT NULL DEFAULT '[]',
+      detected_username TEXT NOT NULL DEFAULT '',
+      port INTEGER NOT NULL DEFAULT 6100,
+      token_url TEXT NOT NULL DEFAULT '',
+      vnc_password TEXT NOT NULL DEFAULT '',
+      account_id INTEGER,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
     CREATE TABLE IF NOT EXISTS machines (
       slug TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -319,6 +344,10 @@ function migrate(database: Database.Database) {
     "new_guard_follows INTEGER NOT NULL DEFAULT 0",
     "new_guard_done INTEGER NOT NULL DEFAULT 1",
     "new_guard_until TEXT",
+    "onboarded INTEGER NOT NULL DEFAULT 0",
+    "follow_ready_at TEXT",
+    "follow_auto_started INTEGER NOT NULL DEFAULT 0",
+    "ps_confirmed_at TEXT",
   ]) {
     try {
       database.exec(`ALTER TABLE accounts ADD COLUMN ${column}`);
@@ -333,6 +362,11 @@ function migrate(database: Database.Database) {
     database.exec("ALTER TABLE machines ADD COLUMN api_key TEXT NOT NULL DEFAULT ''");
   } catch {
     /* column already exists */
+  }
+  try {
+    database.exec("ALTER TABLE onboarding_sessions ADD COLUMN known_contexts TEXT NOT NULL DEFAULT '[]'");
+  } catch {
+    /* table or column already exists */
   }
   try {
     database.exec("ALTER TABLE machines ADD COLUMN profile_base TEXT NOT NULL DEFAULT ''");

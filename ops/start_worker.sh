@@ -63,6 +63,7 @@ values.update(
         "OPENCLI_CONTEXT_ID": ctx,
         "WORKER_DATA_DIR": f"/data/work/{name}",
         "SETUP_ONLY": "false",
+        "OPENCLI_EXTENSION_DIR": "/data/prsocial/opencli-extension",
     }
 )
 Path(f"/data/prsocial/.env.{name}").write_text(

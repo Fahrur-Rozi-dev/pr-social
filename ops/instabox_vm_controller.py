@@ -380,6 +380,8 @@ def manage_machine(row: dict[str, str], fallback_key: str) -> int:
     manual_until = parse_ts(read_meta().get(f"vm_manual_until:{slug}"))
     manual = bool(manual_until and manual_until > now)
     action = "idle" if manual else decide(state, active_job, cooldowns, now)
+    if action == "suspend" and has_active_onboarding(slug):
+        action = "idle"  # never freeze a VM mid-onboarding
     parsed = [c for c in cooldowns if c is not None]
     all_cooling = bool(cooldowns) and len(parsed) == len(cooldowns) and all(c > now for c in parsed)
     # Paused-only workers use a far-future sentinel: they allow suspend but
@@ -427,10 +429,76 @@ def manage_machine(row: dict[str, str], fallback_key: str) -> int:
     return 0 if level == "info" else 1
 
 
+def has_active_onboarding(slug: str) -> bool:
+    if not os.path.exists(DB_PATH):
+        return False
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            row = con.execute(
+                "SELECT COUNT(*) FROM onboarding_sessions "
+                "WHERE vm_slug = ? AND status IN ('pending', 'active') AND expires_at > datetime('now')",
+                (slug,),
+            ).fetchone()
+        finally:
+            con.close()
+        return bool(row and row[0])
+    except sqlite3.Error:
+        return False
+
+
+def auto_follow_jobs() -> None:
+    """Create the unlimited follow job once an onboarded account's 1-day
+    post-confirm rest has passed (and none was ever started for it)."""
+    if not os.path.exists(DB_PATH):
+        return
+    now = utcnow()
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            rows = con.execute(
+                "SELECT id, name, worker_id, follow_ready_at FROM accounts "
+                "WHERE onboarded = 1 AND follow_auto_started = 0 AND status = 'active' "
+                "AND follow_ready_at IS NOT NULL"
+            ).fetchall()
+            for account_id, name, worker_id, ready_at in rows:
+                ready = parse_ts(ready_at)
+                if ready is None or ready > now:
+                    continue
+                exists = con.execute(
+                    "SELECT id FROM jobs WHERE account_id = ? AND action = 'follow' AND unlimited = 1 LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if not exists:
+                    cursor = con.execute(
+                        "INSERT INTO jobs (account_id, worker_id, service_id, action, target_count, unlimited, status) "
+                        "VALUES (?, ?, 1, 'follow', 0, 1, 'queued')",
+                        (account_id, worker_id),
+                    )
+                    con.execute(
+                        "UPDATE accounts SET follow_auto_started = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (account_id,),
+                    )
+                    con.commit()
+                    add_event(f"Auto follow unlimited job #{cursor.lastrowid} created for @{name} after 1-day rest")
+                    print(f"auto follow job #{cursor.lastrowid} for @{name}")
+                else:
+                    con.execute(
+                        "UPDATE accounts SET follow_auto_started = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (account_id,),
+                    )
+                    con.commit()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        print(f"auto_follow_jobs error: {exc!r}")
+
+
 def main(argv: list[str]) -> int:
     if "--selftest" in argv:
         return selftest()
     fallback_key = os.environ.get("INSTABOX_API_KEY", "")
+    auto_follow_jobs()
     rows = machine_rows()
     if not rows:
         machine = os.environ.get("MACHINE_ID", "")

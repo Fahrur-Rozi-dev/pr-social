@@ -14,7 +14,7 @@ type PsAccount = {
   check_status?: string | null;
   check_reason?: string | null;
   linked_at?: string | null;
-  confirm?: { state?: string; until?: string | null } | null;
+  confirm?: { state?: string; until?: string | null; confirmed_at?: string | null } | null;
 };
 
 // Second suspended signal (besides the browser redirect): pr.social's own
@@ -57,8 +57,17 @@ export async function syncAccountStatuses(database: Database.Database): Promise<
     .run(new Date().toISOString());
 
   const accounts = database
-    .prepare("SELECT id, ig_username, api_token, worker_id, status FROM accounts")
-    .all() as Array<{ id: number; ig_username: string; api_token: string; worker_id: string | null; status: string }>;
+    .prepare("SELECT id, ig_username, api_token, worker_id, status, confirm_state, onboarded, follow_ready_at FROM accounts")
+    .all() as Array<{
+      id: number;
+      ig_username: string;
+      api_token: string;
+      worker_id: string | null;
+      status: string;
+      confirm_state: string;
+      onboarded: number;
+      follow_ready_at: string | null;
+    }>;
   const tokens = [
     ...new Set(accounts.map((account) => account.api_token || process.env.PRSOCIAL_API_TOKEN || "").filter(Boolean)),
   ];
@@ -83,6 +92,7 @@ export async function syncAccountStatuses(database: Database.Database): Promise<
          ps_check_status=@ps_check_status, ps_limit_wait=@ps_limit_wait,
          ps_limit_reason=@ps_limit_reason, ps_limit_until=@ps_limit_until,
          ps_warmup=@ps_warmup, ps_linked_at=COALESCE(@ps_linked_at, ps_linked_at),
+         ps_confirmed_at=COALESCE(@ps_confirmed_at, ps_confirmed_at),
          ps_synced_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
      WHERE id=@id`
   );
@@ -114,6 +124,7 @@ export async function syncAccountStatuses(database: Database.Database): Promise<
       ps_limit_until: limitWait > 0 ? new Date(Date.now() + limitWait * 1000).toISOString() : null,
       ps_warmup: warmup,
       ps_linked_at: ps?.linked_at ? String(ps.linked_at) : null,
+      ps_confirmed_at: ps?.confirm?.confirmed_at ? String(ps.confirm.confirmed_at) : null,
     });
 
     // First detection wins: mark suspended right away (same handling as the
@@ -144,6 +155,40 @@ export async function syncAccountStatuses(database: Database.Database): Promise<
         workerId: account.worker_id || undefined,
         level: "error",
         message: `Account @${account.ig_username} has been suspended by Instagram (pr.social ${reason}); tasks stopped`,
+      });
+    }
+
+    // Onboarded accounts: once pr.social reports confirmed, hold follow for
+    // one day before the automatic unlimited follow job may start.
+    if (
+      ps &&
+      !SUSPENDED_REASONS.has(reason) &&
+      account.onboarded === 1 &&
+      !account.follow_ready_at &&
+      ps.confirm?.state === "confirmed" &&
+      ps.confirm.confirmed_at &&
+      account.status !== "suspended"
+    ) {
+      const readyAt = new Date(Date.parse(ps.confirm.confirmed_at) + 86400000)
+        .toISOString()
+        .slice(0, 19)
+        .replace("T", " ");
+      database
+        .prepare("UPDATE accounts SET follow_ready_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .run(readyAt, account.id);
+      if (account.worker_id) {
+        database
+          .prepare(
+            `UPDATE workers SET follow_cooldown_until = CASE
+               WHEN follow_cooldown_until IS NULL OR follow_cooldown_until < ? THEN ?
+               ELSE follow_cooldown_until END, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+          )
+          .run(readyAt, readyAt, account.worker_id);
+      }
+      addEvent({
+        accountId: account.id,
+        workerId: account.worker_id || undefined,
+        message: `Confirmed; follow tasks held until ${readyAt} (1-day post-confirm rest)`,
       });
     }
   }

@@ -417,6 +417,16 @@ export default function Home() {
   const [payoutDestination, setPayoutDestination] = useState("");
   const [withdrawAmount, setWithdrawAmount] = useState("");
   const [newEmployee, setNewEmployee] = useState({ username: "", password: "" });
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [obVm, setObVm] = useState("");
+  const [obSession, setObSession] = useState<{
+    id: number;
+    vm: string;
+    novncUrl: string;
+    vncPassword: string;
+    expiresAt: string;
+  } | null>(null);
+  const [obDetected, setObDetected] = useState<{ username: string; contextId: string; suspended: boolean } | null>(null);
   const [loginError, setLoginError] = useState("");
   const [state, setState] = useState<State>(emptyState);
   const [notice, setNotice] = useState("");
@@ -823,6 +833,89 @@ export default function Home() {
     }
   }
 
+  function openOnboarding() {
+    setObDetected(null);
+    setObSession(null);
+    setObVm(state.machines.find((m) => (m.slots_used ?? 0) < 20)?.slug || state.machines[0]?.slug || "");
+    setNotice("");
+    setOnboardingOpen(true);
+  }
+
+  async function startOnboarding() {
+    setBusy(true);
+    setNotice("");
+    try {
+      const res = await api<{ sessionId: number; novncUrl: string; vncPassword: string; expiresAt: string }>(
+        "/api/employee/onboarding",
+        { method: "POST", body: JSON.stringify({ action: "start", vm: obVm }) }
+      );
+      setObSession({ id: res.sessionId, vm: obVm, novncUrl: res.novncUrl, vncPassword: res.vncPassword, expiresAt: res.expiresAt });
+      setObDetected(null);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Gagal memulai sesi");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function checkOnboarding() {
+    if (!obSession) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      const res = await api<{ detectedUsername: string; contextId: string; suspended: boolean }>(
+        "/api/employee/onboarding",
+        { method: "POST", body: JSON.stringify({ action: "check", sessionId: obSession.id }) }
+      );
+      if (res.detectedUsername) {
+        setObDetected({ username: res.detectedUsername, contextId: res.contextId, suspended: res.suspended });
+      } else {
+        setObDetected(null);
+        setNotice("Belum terdeteksi login. Selesaikan login di desktop VM, lalu cek lagi.");
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Deteksi gagal");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmOnboarding() {
+    if (!obSession) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      const res = await api<{ account: { ig_username: string }; warning?: string | null }>(
+        "/api/employee/onboarding",
+        { method: "POST", body: JSON.stringify({ action: "confirm", sessionId: obSession.id }) }
+      );
+      setOnboardingOpen(false);
+      setObSession(null);
+      setObDetected(null);
+      setNotice(
+        `Akun @${res.account.ig_username} terdaftar.${res.warning ? ` ${res.warning}` : ""} Like konfirmasi berjalan otomatis; follow dimulai setelah akun terkonfirmasi + 1 hari.`
+      );
+      await loadState();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Konfirmasi gagal");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelOnboarding() {
+    if (obSession) {
+      await api("/api/employee/onboarding", {
+        method: "POST",
+        body: JSON.stringify({ action: "cancel", sessionId: obSession.id }),
+      }).catch(() => undefined);
+    }
+    setOnboardingOpen(false);
+    setObSession(null);
+    setObDetected(null);
+    await loadState();
+  }
+
   async function runVerify(account: Account) {
     setBusy(true);
     setNotice("");
@@ -922,7 +1015,7 @@ export default function Home() {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button onClick={() => openAccountModal()} className="inline-flex items-center justify-center rounded-xl bg-gradient-to-r from-indigo-500 to-violet-500 px-3 py-1.5 text-xs font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:brightness-110">
+          <button onClick={openOnboarding} className="inline-flex items-center justify-center rounded-xl bg-gradient-to-r from-indigo-500 to-violet-500 px-3 py-1.5 text-xs font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:brightness-110">
             + Tambah akun
           </button>
           {state.me ? (
@@ -1040,6 +1133,7 @@ export default function Home() {
         </section>
       ) : null}
 
+      {state.me?.role !== "employee" ? (
       <section className="mt-6">
         <form onSubmit={createJob} className="glass rounded-2xl p-5">
           <h2 className="text-sm font-semibold text-zinc-100">Buat job</h2>
@@ -1077,6 +1171,7 @@ export default function Home() {
           </button>
         </form>
       </section>
+      ) : null}
 
       <section className="mt-6 sm:mt-8">
         <SectionTitle hint={`${state.accounts.length} binding`}>Akun</SectionTitle>
@@ -1610,6 +1705,118 @@ export default function Home() {
           </div>
         </div>
       </section>
+
+      {onboardingOpen ? (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4 backdrop-blur-sm"
+          onClick={() => obSession ? undefined : setOnboardingOpen(false)}
+          role="presentation"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="onboarding-title"
+            className="glass max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl p-5"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 id="onboarding-title" className="text-sm font-semibold text-zinc-100">Tambah akun</h2>
+                <p className="mt-0.5 text-[11px] text-zinc-500">Kami buatkan Chrome profile baru khusus akun ini di VM pilihanmu.</p>
+              </div>
+              <button type="button" onClick={() => void cancelOnboarding()} className={ghostBtn}>
+                {obSession ? "Batalkan sesi" : "Tutup"}
+              </button>
+            </div>
+
+            {!obSession ? (
+              <>
+                <div className="mt-4">
+                  <label className={labelCls}>VM</label>
+                  <select className={inputCls} value={obVm} onChange={(e) => setObVm(e.target.value)} required>
+                    <option value="">Pilih VM…</option>
+                    {state.machines.map((m) => (
+                      <option key={m.slug} value={m.slug} disabled={(m.slots_used ?? 0) >= 20}>
+                        {m.name} ({m.slug}) — {m.slots_used ?? 0}/20{(m.slots_used ?? 0) >= 20 ? " (penuh)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <ol className="mt-4 list-decimal space-y-1 pl-5 text-xs leading-5 text-zinc-400">
+                  <li>Kami siapkan profile Chrome baru dan desktop VM untukmu.</li>
+                  <li>Login (atau buat akun baru) di Chrome yang terbuka — selesaikan captcha bila diminta.</li>
+                  <li>Kembali ke sini dan tekan <span className="text-zinc-200">Saya sudah login</span>.</li>
+                </ol>
+                <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+                  {state.me?.role === "admin" ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOnboardingOpen(false);
+                        openAccountModal();
+                      }}
+                      className={`${ghostBtn} w-full sm:w-auto`}
+                    >
+                      Input manual (admin)
+                    </button>
+                  ) : null}
+                  <button disabled={busy || !obVm} onClick={() => void startOnboarding()} className={`${primaryBtn} w-full sm:w-auto`}>
+                    {busy ? "Menyiapkan…" : "Mulai sesi login"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="mt-4 rounded-xl border border-white/[0.06] bg-white/[0.03] p-3 text-xs leading-5 text-zinc-400">
+                  <p>
+                    Sesi di VM <span className="text-zinc-100">{obSession.vm}</span> berakhir{" "}
+                    <span className="font-mono text-zinc-200">{obSession.expiresAt}</span>.
+                  </p>
+                  <p className="mt-1.5">
+                    Password desktop:{" "}
+                    <span className="font-mono select-all text-amber-200">{obSession.vncPassword}</span>
+                  </p>
+                </div>
+                <a
+                  href={obSession.novncUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={`${primaryBtn} mt-4 w-full`}
+                >
+                  Buka desktop VM
+                </a>
+                <ol className="mt-4 list-decimal space-y-1 pl-5 text-xs leading-5 text-zinc-400">
+                  <li>Masukkan password desktop di atas saat diminta.</li>
+                  <li>Login (atau buat akun baru) di Chrome yang terbuka, selesaikan captcha bila diminta.</li>
+                  <li>Kembali ke tab ini, lalu tekan tombol di bawah.</li>
+                </ol>
+                {obDetected ? (
+                  <div className="mt-4 rounded-xl border border-emerald-400/25 bg-emerald-400/10 px-3 py-3 text-sm text-emerald-200">
+                    Terdeteksi <span className="font-semibold">@{obDetected.username}</span>
+                    <span className="ml-2 font-mono text-[10px] text-emerald-300/70">{obDetected.contextId}</span>
+                    {obDetected.suspended ? (
+                      <span className="mt-1 block text-xs text-rose-300">Akun ini terdeteksi suspended.</span>
+                    ) : null}
+                  </div>
+                ) : null}
+                <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+                  <button type="button" disabled={busy} onClick={() => void checkOnboarding()} className={`${ghostBtn} w-full sm:w-auto`}>
+                    Saya sudah login — cek
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !obDetected?.username || obDetected.suspended}
+                    onClick={() => void confirmOnboarding()}
+                    className={`${primaryBtn} w-full sm:w-auto`}
+                  >
+                    Ya, ini akun saya
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      ) : null}
 
       {accountModalOpen ? (
         <div
