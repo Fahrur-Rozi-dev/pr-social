@@ -1,18 +1,25 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
-import { requireAdmin } from "@/lib/auth";
+import { userFromRequest } from "@/lib/auth";
 import { addEvent, db, type AccountRow, type JobRow } from "@/lib/db";
 
 
-export async function GET() {
-  const denied = await requireAdmin();
-  if (denied) return denied;
-  const jobs = db().prepare("SELECT * FROM jobs ORDER BY id DESC LIMIT 100").all() as JobRow[];
+export async function GET(req: NextRequest) {
+  const user = userFromRequest(req);
+  if (!user) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  const jobs =
+    user.role === "employee"
+      ? (db()
+          .prepare(
+            "SELECT * FROM jobs WHERE account_id IN (SELECT id FROM accounts WHERE employee_id = ?) ORDER BY id DESC LIMIT 100"
+          )
+          .all(user.id) as JobRow[])
+      : (db().prepare("SELECT * FROM jobs ORDER BY id DESC LIMIT 100").all() as JobRow[]);
   return NextResponse.json({ jobs });
 }
 
 export async function POST(req: NextRequest) {
-  const denied = await requireAdmin();
-  if (denied) return denied;
+  const user = userFromRequest(req);
+  if (!user) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
 
   const accountId = Number(body.account_id || body.accountId || 0);
@@ -21,6 +28,9 @@ export async function POST(req: NextRequest) {
     | undefined;
   if (!account) {
     return NextResponse.json({ error: "account not found" }, { status: 404 });
+  }
+  if (user.role === "employee" && account.employee_id !== user.id) {
+    return NextResponse.json({ error: "forbidden" }, { status: 403 });
   }
 
   const serviceId = Number(body.service_id || body.serviceId || 1);
@@ -55,8 +65,8 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const denied = await requireAdmin();
-  if (denied) return denied;
+  const user = userFromRequest(req);
+  if (!user) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
   const id = Number(body.id || 0);
   const action = String(body.action || "");
@@ -65,6 +75,14 @@ export async function PATCH(req: NextRequest) {
   }
   const job = db().prepare("SELECT * FROM jobs WHERE id = ?").get(id) as JobRow | undefined;
   if (!job) return NextResponse.json({ error: "job not found" }, { status: 404 });
+  if (user.role === "employee") {
+    const account = db().prepare("SELECT employee_id FROM accounts WHERE id = ?").get(job.account_id) as
+      | { employee_id: number | null }
+      | undefined;
+    if (!account || account.employee_id !== user.id) {
+      return NextResponse.json({ error: "forbidden" }, { status: 403 });
+    }
+  }
 
   const status = action === "cancel" ? "cancelled" : action === "pause" ? "paused" : "queued";
   const updated = db()

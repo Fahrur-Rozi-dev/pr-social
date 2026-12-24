@@ -10,6 +10,8 @@ type Account = {
   api_token_hint?: string;
   worker_id: string | null;
   vm_slug: string;
+  employee_id: number | null;
+  employee_name?: string | null;
   opencli_context_id: string;
   profile_path: string;
   profile_dir: string;
@@ -36,6 +38,38 @@ type Machine = {
   slug: string;
   name: string;
   machine_id: string;
+  slots_used?: number;
+};
+
+type Me = { id: number; username: string; role: string };
+
+type Payout = {
+  gross_settled_3d: number;
+  commission: number;
+  pending: number;
+  paid: number;
+  withdrawable: number;
+};
+
+type Withdraw = {
+  id: number;
+  employee_id: number;
+  employee_name?: string | null;
+  amount: number;
+  destination: string;
+  status: string;
+  note: string | null;
+  created_at: string;
+  decided_at: string | null;
+};
+
+type PublicUser = {
+  id: number;
+  username: string;
+  role: string;
+  payout_destination: string;
+  disabled: number;
+  created_at: string;
 };
 
 type Worker = {
@@ -114,6 +148,7 @@ type VmStats = {
 };
 
 type State = {
+  me: Me | null;
   accounts: Account[];
   workers: Worker[];
   machines: Machine[];
@@ -123,9 +158,14 @@ type State = {
   earnings: Earnings[];
   meta: Record<string, string>;
   vm_stats: Record<string, VmStats>;
+  users: PublicUser[];
+  withdrawals: Withdraw[];
+  payout: Payout | null;
+  payout_destination: string;
 };
 
 const emptyState: State = {
+  me: null,
   accounts: [],
   workers: [],
   machines: [],
@@ -135,6 +175,10 @@ const emptyState: State = {
   earnings: [],
   meta: {},
   vm_stats: {},
+  users: [],
+  withdrawals: [],
+  payout: null,
+  payout_destination: "",
 };
 
 const TONES: Record<string, string> = {
@@ -369,6 +413,10 @@ const ghostBtn =
 export default function Home() {
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [password, setPassword] = useState("");
+  const [loginUsername, setLoginUsername] = useState("");
+  const [payoutDestination, setPayoutDestination] = useState("");
+  const [withdrawAmount, setWithdrawAmount] = useState("");
+  const [newEmployee, setNewEmployee] = useState({ username: "", password: "" });
   const [loginError, setLoginError] = useState("");
   const [state, setState] = useState<State>(emptyState);
   const [notice, setNotice] = useState("");
@@ -404,6 +452,11 @@ export default function Home() {
         meta: data.meta ?? {},
         machines: data.machines ?? [],
         vm_stats: data.vm_stats ?? {},
+        users: data.users ?? [],
+        withdrawals: data.withdrawals ?? [],
+        payout: data.payout ?? null,
+        payout_destination: data.payout_destination ?? "",
+        me: data.me ?? null,
       });
       setAuthed(true);
     } catch {
@@ -431,6 +484,10 @@ export default function Home() {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (state.payout_destination) setPayoutDestination(state.payout_destination);
+  }, [state.payout_destination]);
 
   useEffect(() => {
     if (!accountModalOpen) return;
@@ -539,7 +596,10 @@ export default function Home() {
     e.preventDefault();
     setLoginError("");
     try {
-      await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password }) });
+      await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username: loginUsername.trim() || undefined, password }),
+      });
       setPassword("");
       setAuthed(true);
       await loadState();
@@ -680,6 +740,89 @@ export default function Home() {
     }
   }
 
+  async function requestWithdraw() {
+    setBusy(true);
+    setNotice("");
+    try {
+      const amount = withdrawAmount.trim() ? Number(withdrawAmount) : undefined;
+      await api("/api/employee/withdraw", {
+        method: "POST",
+        body: JSON.stringify({ amount, destination: payoutDestination.trim() }),
+      });
+      setWithdrawAmount("");
+      setNotice("Request withdraw terkirim. Menunggu diproses admin.");
+      await loadState();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Gagal withdraw");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveDestination() {
+    setBusy(true);
+    try {
+      await api("/api/employee/withdraw", {
+        method: "PATCH",
+        body: JSON.stringify({ destination: payoutDestination }),
+      });
+      setNotice("Tujuan pembayaran disimpan.");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Gagal menyimpan tujuan");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function decideWithdraw(id: number, action: "paid" | "reject") {
+    const note = window.prompt(action === "paid" ? "Catatan / referensi transfer (opsional):" : "Alasan ditolak (opsional):");
+    if (note === null) return;
+    setBusy(true);
+    try {
+      await api("/api/admin/withdrawals", {
+        method: "POST",
+        body: JSON.stringify({ id, action, note: note || undefined }),
+      });
+      setNotice(action === "paid" ? `Withdraw #${id} ditandai lunas.` : `Withdraw #${id} ditolak.`);
+      await loadState();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Gagal memproses withdraw");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function createEmployee(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setNotice("");
+    try {
+      await api("/api/admin/users", { method: "POST", body: JSON.stringify(newEmployee) });
+      setNewEmployee({ username: "", password: "" });
+      setNotice("Karyawan dibuat.");
+      await loadState();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Gagal membuat karyawan");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleUser(id: number, disabled: boolean) {
+    setBusy(true);
+    try {
+      await api("/api/admin/users", {
+        method: "PATCH",
+        body: JSON.stringify({ id, action: disabled ? "enable" : "disable" }),
+      });
+      await loadState();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Gagal mengubah user");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function runVerify(account: Account) {
     setBusy(true);
     setNotice("");
@@ -739,13 +882,22 @@ export default function Home() {
               <p className="text-xs text-zinc-400">Control plane untuk worker Instabox</p>
             </div>
           </div>
-          <label className={`${labelCls} mt-6 block`}>Password admin</label>
+          <label className={`${labelCls} mt-6 block`}>Username</label>
+          <input
+            type="text"
+            value={loginUsername}
+            onChange={(e) => setLoginUsername(e.target.value)}
+            className={inputCls}
+            placeholder="Karyawan: username dari admin · Admin: kosongkan"
+            autoComplete="username"
+          />
+          <label className={`${labelCls} mt-4 block`}>Password</label>
           <input
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             className={inputCls}
-            placeholder="ADMIN_PASSWORD"
+            placeholder="Password"
             autoFocus
           />
           {loginError ? <p className="mt-3 text-sm text-rose-300">{loginError}</p> : null}
@@ -773,6 +925,9 @@ export default function Home() {
           <button onClick={() => openAccountModal()} className="inline-flex items-center justify-center rounded-xl bg-gradient-to-r from-indigo-500 to-violet-500 px-3 py-1.5 text-xs font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:brightness-110">
             + Tambah akun
           </button>
+          {state.me ? (
+            <Pill label={`${state.me.username} · ${state.me.role}`} tone={state.me.role === "admin" ? "queued" : "online"} />
+          ) : null}
           <Pill label={`VM ${runningVms}/${state.machines.length} on`} tone={runningVms ? "online" : "waiting"} />
           <Pill label={`${onlineWorkers} worker online`} tone={onlineWorkers ? "online" : "offline"} />
           <button onClick={() => void loadState()} className={ghostBtn}>
@@ -820,6 +975,73 @@ export default function Home() {
           accent="amber"
         />
       </section>
+
+      {state.me?.role === "employee" && state.payout ? (
+        <section className="glass mt-6 rounded-2xl p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">Komisi saya (40%)</h2>
+              <p className="mt-1 max-w-xl text-xs leading-5 text-zinc-500">
+                Hanya earnings berstatus <span className="text-emerald-300">settled</span> yang sudah berumur
+                ≥ 3 hari yang bisa ditarik. Minimum withdraw <span className="text-zinc-200">$0.10</span>.
+              </p>
+            </div>
+            <div className="text-right">
+              <p className="text-[11px] uppercase tracking-wider text-zinc-500">Bisa ditarik</p>
+              <p className="font-mono text-2xl font-semibold text-emerald-300">{usd(state.payout.withdrawable)}</p>
+              <p className="mt-0.5 font-mono text-[11px] text-zinc-500">
+                pending {usd(state.payout.pending)} · sudah dibayar {usd(state.payout.paid)} · gross settled ≥3 hari{" "}
+                {usd(state.payout.gross_settled_3d)}
+              </p>
+            </div>
+          </div>
+          <div className="mt-4 grid gap-3 sm:grid-cols-[1fr_180px_auto_auto]">
+            <div>
+              <label className={labelCls}>Tujuan pembayaran (e-wallet/bank)</label>
+              <input
+                className={inputCls}
+                value={payoutDestination}
+                onChange={(e) => setPayoutDestination(e.target.value)}
+                placeholder="mis. DANA 08xx / BCA 1234567890 a.n. Nama"
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Nominal ($)</label>
+              <input
+                className={inputCls}
+                type="number"
+                min="0.1"
+                step="0.0001"
+                value={withdrawAmount}
+                onChange={(e) => setWithdrawAmount(e.target.value)}
+                placeholder="semua saldo"
+              />
+            </div>
+            <button disabled={busy} onClick={() => void saveDestination()} className={`${ghostBtn} self-end`}>
+              Simpan tujuan
+            </button>
+            <button
+              disabled={busy || state.payout.withdrawable < 0.1}
+              onClick={() => void requestWithdraw()}
+              className={`${primaryBtn} self-end`}
+            >
+              Withdraw
+            </button>
+          </div>
+          {state.withdrawals.length ? (
+            <div className="mt-4 space-y-1.5">
+              {state.withdrawals.slice(0, 5).map((w) => (
+                <div key={w.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-white/[0.06] bg-white/[0.03] px-3 py-2 text-[11px]">
+                  <span className="font-mono text-zinc-200">{usd(w.amount)}</span>
+                  <Pill label={w.status} tone={w.status} />
+                  <span className="min-w-0 flex-1 truncate text-zinc-500">{w.destination}</span>
+                  <span className="text-zinc-600">{w.created_at}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
 
       <section className="mt-6">
         <form onSubmit={createJob} className="glass rounded-2xl p-5">
@@ -896,6 +1118,7 @@ export default function Home() {
                       <p className="truncate font-mono text-[10px] text-zinc-500" title={`${a.name} · ${a.worker_id || "tanpa worker"}`}>
                         {a.name !== a.ig_username ? `${a.name} · ` : ""}
                         {a.worker_id || "tanpa worker"}
+                        {a.employee_name ? ` · ${a.employee_name}` : ""}
                       </p>
                     </div>
                   </div>
@@ -1146,6 +1369,108 @@ export default function Home() {
         </div>
       </section>
 
+      {state.me?.role === "admin" ? (
+        <>
+          <section className="mt-6 sm:mt-8">
+            <SectionTitle hint={`${state.withdrawals.filter((w) => w.status === "pending").length} pending`}>
+              Request withdraw
+            </SectionTitle>
+            <div className="glass space-y-2 rounded-2xl p-4">
+              {state.withdrawals.length === 0 ? (
+                <p className="text-sm text-zinc-500">Belum ada request withdraw.</p>
+              ) : null}
+              {state.withdrawals.map((w) => (
+                <div
+                  key={w.id}
+                  className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 text-xs"
+                >
+                  <span className="font-medium text-zinc-100">{w.employee_name || `#${w.employee_id}`}</span>
+                  <span className="font-mono font-semibold text-emerald-300">{usd(w.amount)}</span>
+                  <Pill label={w.status} tone={w.status} />
+                  <span className="min-w-0 flex-1 truncate text-zinc-400" title={w.destination}>
+                    {w.destination}
+                  </span>
+                  <span className="text-zinc-600">{w.created_at}</span>
+                  {w.note ? <span className="text-zinc-500">· {w.note}</span> : null}
+                  {w.status === "pending" ? (
+                    <span className="flex gap-1.5">
+                      <button
+                        disabled={busy}
+                        onClick={() => void decideWithdraw(w.id, "paid")}
+                        className="rounded-lg border border-emerald-400/25 bg-emerald-400/10 px-2.5 py-1 text-[11px] text-emerald-300 transition hover:bg-emerald-400/20 disabled:opacity-50"
+                      >
+                        Sudah dibayar
+                      </button>
+                      <button
+                        disabled={busy}
+                        onClick={() => void decideWithdraw(w.id, "reject")}
+                        className="rounded-lg border border-rose-400/20 bg-rose-400/10 px-2.5 py-1 text-[11px] text-rose-300 transition hover:bg-rose-400/20 disabled:opacity-50"
+                      >
+                        Tolak
+                      </button>
+                    </span>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="mt-6 sm:mt-8">
+            <SectionTitle hint="invite-only · maks 20 akun/karyawan">Karyawan</SectionTitle>
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <form onSubmit={createEmployee} className="glass rounded-2xl p-4">
+                <h3 className="text-sm font-semibold text-zinc-100">Tambah karyawan</h3>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className={labelCls}>Username</label>
+                    <input
+                      className={inputCls}
+                      value={newEmployee.username}
+                      onChange={(e) => setNewEmployee({ ...newEmployee, username: e.target.value })}
+                      placeholder="nama.karyawan"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>Password awal (min. 8 karakter)</label>
+                    <input
+                      className={inputCls}
+                      type="password"
+                      value={newEmployee.password}
+                      onChange={(e) => setNewEmployee({ ...newEmployee, password: e.target.value })}
+                      placeholder="••••••••"
+                      required
+                    />
+                  </div>
+                </div>
+                <button disabled={busy} className={`${primaryBtn} mt-4`}>
+                  Buat karyawan
+                </button>
+              </form>
+              <div className="glass space-y-2 rounded-2xl p-4">
+                {state.users.length === 0 ? (
+                  <p className="text-sm text-zinc-500">Belum ada user karyawan.</p>
+                ) : null}
+                {state.users.map((u) => (
+                  <div
+                    key={u.id}
+                    className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.06] bg-white/[0.03] px-3 py-2.5 text-xs"
+                  >
+                    <span className="font-medium text-zinc-100">{u.username}</span>
+                    <Pill label={u.role} tone={u.role} />
+                    <Pill label={u.disabled ? "disabled" : "active"} tone={u.disabled ? "failed" : "online"} />
+                    <span className="min-w-0 flex-1 truncate text-zinc-500">{u.payout_destination || "tujuan belum diisi"}</span>
+                    <button disabled={busy} onClick={() => void toggleUser(u.id, u.disabled === 1)} className={ghostBtn}>
+                      {u.disabled ? "Aktifkan" : "Nonaktifkan"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </section>
+        </>
+      ) : null}
+
       <section className="mt-6 sm:mt-8">
         <SectionTitle hint={`${state.jobs.length} job terakhir`}>Job</SectionTitle>
         <div className="glass overflow-hidden rounded-2xl">
@@ -1335,8 +1660,8 @@ export default function Home() {
                 <select className={inputCls} value={accountForm.vm} onChange={(e) => setAccountForm({ ...accountForm, vm: e.target.value })} required>
                   <option value="">Pilih VM…</option>
                   {state.machines.map((m) => (
-                    <option key={m.slug} value={m.slug}>
-                      {m.name} ({m.slug})
+                    <option key={m.slug} value={m.slug} disabled={(m.slots_used ?? 0) >= 20}>
+                      {m.name} ({m.slug}) — {m.slots_used ?? 0}/20{(m.slots_used ?? 0) >= 20 ? " (penuh)" : ""}
                     </option>
                   ))}
                 </select>

@@ -8,6 +8,7 @@ export type AccountRow = {
   api_token: string;
   worker_id: string | null;
   vm_slug: string;
+  employee_id: number | null;
   opencli_context_id: string;
   profile_path: string;
   profile_dir: string;
@@ -31,6 +32,27 @@ export type AccountRow = {
   last_error: string | null;
   created_at: string;
   updated_at: string;
+};
+
+export type UserRow = {
+  id: number;
+  username: string;
+  password_hash: string;
+  role: string;
+  payout_destination: string;
+  disabled: number;
+  created_at: string;
+};
+
+export type WithdrawRow = {
+  id: number;
+  employee_id: number;
+  amount: number;
+  destination: string;
+  status: string;
+  note: string | null;
+  created_at: string;
+  decided_at: string | null;
 };
 
 export type MachineRow = {
@@ -127,6 +149,7 @@ function migrate(database: Database.Database) {
       api_token TEXT NOT NULL DEFAULT '',
       worker_id TEXT,
       vm_slug TEXT NOT NULL DEFAULT '',
+      employee_id INTEGER,
       opencli_context_id TEXT NOT NULL DEFAULT '',
       profile_path TEXT NOT NULL DEFAULT '',
       profile_dir TEXT NOT NULL DEFAULT 'Default',
@@ -217,6 +240,34 @@ function migrate(database: Database.Database) {
       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'employee',
+      payout_destination TEXT NOT NULL DEFAULT '',
+      disabled INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS withdraw_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      amount REAL NOT NULL,
+      destination TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      note TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      decided_at TEXT
+    );
+
     CREATE TABLE IF NOT EXISTS machines (
       slug TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -244,7 +295,11 @@ function migrate(database: Database.Database) {
       /* column already exists */
     }
   }
-  for (const column of ["vm_slug TEXT NOT NULL DEFAULT ''", "opencli_context_id TEXT NOT NULL DEFAULT ''"]) {
+  for (const column of [
+    "vm_slug TEXT NOT NULL DEFAULT ''",
+    "employee_id INTEGER",
+    "opencli_context_id TEXT NOT NULL DEFAULT ''",
+  ]) {
     try {
       database.exec(`ALTER TABLE accounts ADD COLUMN ${column}`);
     } catch {
@@ -317,6 +372,43 @@ export function addEvent(input: {
       level: input.level ?? "info",
       message: input.message,
     });
+}
+
+export const COMMISSION_RATE = 0.4;
+export const WITHDRAW_MIN = 0.1;
+
+function round4(value: number) {
+  return Math.round(value * 10000) / 10000;
+}
+
+/** Settled-than-3-days commission balance for one employee (see withdraw rules). */
+export function employeePayout(database: Database.Database, employeeId: number) {
+  const gross = (
+    database
+      .prepare(
+        `SELECT COALESCE(SUM(reward), 0) AS gross FROM assignments
+         WHERE account_id IN (SELECT id FROM accounts WHERE employee_id = ?)
+           AND status = 'settled' AND reward IS NOT NULL
+           AND finished_at <= datetime('now', '-3 days')`
+      )
+      .get(employeeId) as { gross: number }
+  ).gross;
+  const sums = database
+    .prepare(
+      `SELECT status, COALESCE(SUM(amount), 0) AS total FROM withdraw_requests
+       WHERE employee_id = ? GROUP BY status`
+    )
+    .all(employeeId) as Array<{ status: string; total: number }>;
+  const byStatus = Object.fromEntries(sums.map((row) => [row.status, row.total]));
+  const commission = round4(gross * COMMISSION_RATE);
+  const reserved = round4((byStatus.pending || 0) + (byStatus.paid || 0));
+  return {
+    gross_settled_3d: round4(gross),
+    commission: round4(commission),
+    pending: round4(byStatus.pending || 0),
+    paid: round4(byStatus.paid || 0),
+    withdrawable: round4(Math.max(0, commission - reserved)),
+  };
 }
 
 export function publicAccount(row: AccountRow) {
