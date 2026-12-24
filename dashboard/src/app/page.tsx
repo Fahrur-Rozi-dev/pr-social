@@ -981,10 +981,7 @@ export default function Home() {
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold text-zinc-100">Komisi saya (40%)</h2>
-              <p className="mt-1 max-w-xl text-xs leading-5 text-zinc-500">
-                Hanya earnings berstatus <span className="text-emerald-300">settled</span> yang sudah berumur
-                ≥ 3 hari yang bisa ditarik. Minimum withdraw <span className="text-zinc-200">$0.10</span>.
-              </p>
+
             </div>
             <div className="text-right">
               <p className="text-[11px] uppercase tracking-wider text-zinc-500">Bisa ditarik</p>
