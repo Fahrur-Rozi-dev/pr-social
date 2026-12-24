@@ -1,0 +1,36 @@
+services:
+  worker-setyabudisutrana:
+    build: .
+    env_file:
+      - .env
+    environment:
+      # Account identity/profile values come from .env so the same compose
+      # file can be reused for a different pilot account.
+      ACCOUNT_NAME: "${ACCOUNT_NAME:-setyabudisutrana}"
+      IG_USERNAME: "${IG_USERNAME:-setyabudisutrana}"
+      OPENCLI_CONTEXT_ID: "${OPENCLI_CONTEXT_ID:-}"
+      CHROME_USER_DATA_DIR: "${CHROME_USER_DATA_DIR:-/data/prsocial/profiles/whatifaioffic}"
+      CHROME_PROFILE_DIRECTORY: "${CHROME_PROFILE_DIRECTORY:-Default}"
+      DISPLAY: ":99"
+      WORKER_DATA_DIR: /data/work
+      START_VNC: "${START_VNC:-false}"
+      BROWSER_BACKEND: "opencli"
+      SETUP_ONLY: "${SETUP_ONLY:-true}"
+      DISPATCH_MODE: "${DISPATCH_MODE:-standalone}"
+      DASHBOARD_BASE_URL: "${DASHBOARD_BASE_URL:-}"
+      WORKER_SHARED_TOKEN: "${WORKER_SHARED_TOKEN:-}"
+      WORKER_ID: "${WORKER_ID:-}"
+    volumes:
+      - chrome_profiles:/data/chrome-profiles
+      - worker_state:/data/work
+    # Chrome/OpenCLI must stay on the container loopback. noVNC (6080) is for
+    # private overlay/VPN/SSM access only; do not publish it publicly.
+    ports:
+      - "127.0.0.1:6080:6080"
+    restart: unless-stopped
+    mem_limit: 1600m
+    cpus: 1.0
+
+volumes:
+  chrome_profiles:
+  worker_state:

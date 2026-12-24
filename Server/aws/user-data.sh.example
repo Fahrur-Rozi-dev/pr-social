@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euxo pipefail
+
+# Example EC2 user-data for Ubuntu. Review before use; adapt the mount point,
+# Docker install source, and secret injection to your account policies.
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y docker.io docker-compose-v2
+systemctl enable --now docker
+
+# Example: mount the persistent data volume (replace DEVICE as needed).
+# DEVICE="$(lsblk -o NAME,TYPE,SIZE,MODEL | awk '/30G|40G/ {print "/dev/"$1; exit}')"
+# if [ -n "${DEVICE:-}" ]; then
+#   mkdir -p /data
+#   mount "${DEVICE}" /data
+#   grep -F -- "${DEVICE} /data" /etc/fstab >/dev/null || echo "${DEVICE} /data ext4 defaults,nofail 0 2" >> /etc/fstab
+# fi
+
+# Application rollout is intentionally manual: copy Server/ via SSM/SCP,
+# create .env from SSM/Secrets Manager, then run docker compose up.

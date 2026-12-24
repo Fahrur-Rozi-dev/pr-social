@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Suspend an Instabox VM while every account on it is cooling down >7 min,
+then resume it shortly before the earliest cooldown ends.
+
+Runs on the dashboard host (EC2): the VM itself cannot do this while suspended.
+Env: INSTABOX_API_KEY, MACHINE_ID, WORKER_IDS (comma separated),
+     DATABASE_PATH, COOLDOWN_THRESHOLD_SECONDS=420, WAKE_BEFORE_SECONDS=120.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import sqlite3
+import sys
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timedelta, timezone
+
+API_BASE = "https://api.instabox.sh"
+THRESHOLD = float(os.getenv("COOLDOWN_THRESHOLD_SECONDS", "420"))
+WAKE_BEFORE = float(os.getenv("WAKE_BEFORE_SECONDS", "120"))
+DB_PATH = os.getenv("DATABASE_PATH", "/home/ec2-user/prsocial-dashboard/data/prsocial.db")
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_ts(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def decide(
+    machine_state: str,
+    active_job: bool,
+    cooldowns: list[datetime | None],
+    now: datetime,
+) -> str:
+    """Return 'suspend', 'resume' or 'idle'."""
+    parsed = [c for c in cooldowns if c is not None]
+    all_cooling = bool(cooldowns) and len(parsed) == len(cooldowns) and all(c > now for c in parsed)
+    if machine_state == "running" and all_cooling:
+        if (min(parsed) - now).total_seconds() > THRESHOLD:
+            return "suspend"
+        return "idle"
+    if machine_state == "suspended" and active_job:
+        if not all_cooling:
+            # Cooldown expired or unknown: the worker needs the VM back.
+            return "resume"
+        if (min(parsed) - now).total_seconds() <= WAKE_BEFORE:
+            return "resume"
+    return "idle"
+
+
+def api(method: str, path: str, key: str, body: dict | None = None, timeout: int = 60) -> tuple[int, dict]:
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"X-API-Key": key, "Idempotency-Key": str(uuid.uuid4())}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(API_BASE + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        return exc.code, {"error": exc.read().decode()[:500]}
+    except OSError as exc:
+        return 0, {"error": str(exc)[:500]}
+
+
+def worker_ids_for_machine(machine: str) -> list[str]:
+    """Worker ids bound to this VM, read from the dashboard's account registry."""
+    if not os.path.exists(DB_PATH):
+        return []
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            row = con.execute(
+                "SELECT slug FROM machines WHERE machine_id = ?", (machine,)
+            ).fetchone()
+            if not row:
+                return []
+            rows = con.execute(
+                "SELECT worker_id FROM accounts "
+                "WHERE vm_slug = ? AND status = 'active' "
+                "AND worker_id IS NOT NULL AND worker_id <> ''",
+                (row[0],),
+            ).fetchall()
+        finally:
+            con.close()
+        return [str(row[0]) for row in rows]
+    except sqlite3.Error:
+        return []
+
+
+def vm_accounts(machine: str) -> list[dict[str, str]]:
+    if not os.path.exists(DB_PATH):
+        return []
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            row = con.execute(
+                "SELECT slug FROM machines WHERE machine_id = ?", (machine,)
+            ).fetchone()
+            if not row:
+                return []
+            rows = con.execute(
+                "SELECT name, ig_username, worker_id, profile_path, profile_dir, opencli_context_id "
+                "FROM accounts WHERE vm_slug = ? AND status = 'active' "
+                "AND worker_id IS NOT NULL AND worker_id <> '' "
+                "AND opencli_context_id <> '' ORDER BY id",
+                (row[0],),
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    keys = ("name", "ig_username", "worker_id", "profile_path", "profile_dir", "opencli_context_id")
+    return [dict(zip(keys, row)) for row in rows]
+
+
+def suspended_worker_ids(machine: str) -> list[str]:
+    if not os.path.exists(DB_PATH):
+        return []
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            row = con.execute(
+                "SELECT slug FROM machines WHERE machine_id = ?", (machine,)
+            ).fetchone()
+            if not row:
+                return []
+            rows = con.execute(
+                "SELECT worker_id FROM accounts "
+                "WHERE vm_slug = ? AND status = 'suspended' "
+                "AND worker_id IS NOT NULL AND worker_id <> ''",
+                (row[0],),
+            ).fetchall()
+        finally:
+            con.close()
+        return [str(row[0]) for row in rows]
+    except sqlite3.Error:
+        return []
+
+
+def stop_suspended_workers(machine: str, key: str) -> None:
+    """Kill worker processes whose account was marked suspended (detection #2)."""
+    worker_ids = suspended_worker_ids(machine)
+    if not worker_ids:
+        return
+    wanted = json.dumps(sorted(set(worker_ids)))
+    cmd = (
+        "python3 - <<'PY'\n"
+        "import json, os, signal\n"
+        f"WANTED = set(json.loads({wanted!r}))\n"
+        "for pid in os.listdir('/proc'):\n"
+        "    if not pid.isdigit():\n"
+        "        continue\n"
+        "    try:\n"
+        "        cmdline = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\\0')\n"
+        "        if not any(b'worker.main' in c for c in cmdline):\n"
+        "            continue\n"
+        "        env = dict(x.split(b'=', 1) for x in open(f'/proc/{pid}/environ', 'rb').read().split(b'\\0') if b'=' in x)\n"
+        "        wid = env.get(b'WORKER_ID', b'').decode()\n"
+        "        if wid in WANTED:\n"
+        "            os.kill(int(pid), signal.SIGCONT)\n"
+        "            os.kill(int(pid), signal.SIGTERM)\n"
+        "            print('stopped suspended worker', pid, wid)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "PY"
+    )
+    status, body = api(
+        "POST",
+        f"/v1/machines/{machine}/exec",
+        key,
+        {"cmd": cmd, "timeoutSeconds": 120},
+        timeout=150,
+    )
+    if status not in (200, 201, 202):
+        print(f"stop_suspended_workers failed: HTTP {status} {json.dumps(body)[:200]}")
+
+
+def ensure_workers(machine: str, key: str) -> None:
+    """Start one worker per bound account; start_worker.sh is idempotent and caps."""
+    accounts = vm_accounts(machine)
+    if not accounts:
+        return
+    lines = []
+    for account in accounts:
+        args = [
+            "/data/prsocial/start_worker.sh",
+            account["name"],
+            account["ig_username"],
+            account["worker_id"],
+            account["profile_path"],
+            account["profile_dir"],
+            account["opencli_context_id"],
+        ]
+        lines.append(" ".join(shlex.quote(arg) for arg in args))
+    status, body = api(
+        "POST",
+        f"/v1/machines/{machine}/exec",
+        key,
+        {"cmd": "\n".join(lines), "timeoutSeconds": 180},
+        timeout=200,
+    )
+    if status not in (200, 201, 202):
+        print(f"ensure_workers failed: HTTP {status} {json.dumps(body)[:200]}")
+    else:
+        print(f"ensure_workers: {len(accounts)} account(s) checked")
+
+
+def read_state(worker_ids: list[str]) -> tuple[list[datetime | None], bool]:
+    if not worker_ids or not os.path.exists(DB_PATH):
+        return [], False
+    marks = ",".join("?" for _ in worker_ids)
+    con = sqlite3.connect(DB_PATH, timeout=10)
+    try:
+        rows = con.execute(
+            f"SELECT id, cooldown_until, follow_cooldown_until, like_cooldown_until "
+            f"FROM workers WHERE id IN ({marks})",
+            worker_ids,
+        ).fetchall()
+        pending_rows = con.execute(
+            f"SELECT DISTINCT worker_id, action FROM jobs "
+            f"WHERE status IN ('queued', 'running', 'waiting') AND worker_id IN ({marks})",
+            worker_ids,
+        ).fetchall()
+        active = con.execute(
+            f"SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running', 'waiting') "
+            f"AND worker_id IN ({marks})",
+            worker_ids,
+        ).fetchone()[0]
+    finally:
+        con.close()
+    now = utcnow()
+    pending: dict[str, set[str]] = {}
+    for worker_id, action in pending_rows:
+        pending.setdefault(str(worker_id), set()).add(str(action))
+    by_id: dict[str, datetime | None] = {}
+    for worker_id, legacy, follow, like in rows:
+        worker_id = str(worker_id)
+        columns = {"follow": parse_ts(follow), "like": parse_ts(like)}
+        has_action_data = columns["follow"] is not None or columns["like"] is not None
+        actions = pending.get(worker_id) or set()
+        if not actions:
+            # Nothing runnable (no jobs or all paused): the VM may sleep. New
+            # or resumed jobs set active=True and wake it again.
+            by_id[worker_id] = now + timedelta(days=365)
+            continue
+        waits: list[datetime] = []
+        blocked = bool(actions)
+        for action in actions:
+            until = columns.get(action)
+            if until is None and not has_action_data:
+                until = parse_ts(legacy)
+            if until is None or until <= now:
+                blocked = False
+                break
+            waits.append(until)
+        by_id[worker_id] = min(waits) if blocked and waits else None
+    # A missing worker row counts as "not cooling": never suspend on partial info.
+    return [by_id.get(worker_id) for worker_id in worker_ids], bool(active)
+
+
+def read_meta() -> dict[str, str]:
+    if not os.path.exists(DB_PATH):
+        return {}
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            rows = con.execute("SELECT key, value FROM meta").fetchall()
+        finally:
+            con.close()
+        return {str(key): str(value) for key, value in rows}
+    except sqlite3.Error:
+        return {}
+
+
+def add_event(message: str, level: str = "info") -> None:
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            con.execute(
+                "INSERT INTO events (worker_id, level, message) VALUES ('vm-controller', ?, ?)",
+                (level, message),
+            )
+            con.commit()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+
+
+def set_meta(values: dict[str, str]) -> None:
+    if not os.path.exists(DB_PATH):
+        return
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS meta ("
+                "key TEXT PRIMARY KEY, value TEXT, "
+                "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            )
+            for key, value in values.items():
+                con.execute(
+                    "INSERT INTO meta (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+                    (key, value),
+                )
+            con.commit()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+
+
+def selftest() -> int:
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    cases = [
+        (("running", True, [now + timedelta(minutes=10)]), "suspend"),
+        (("running", True, [now + timedelta(minutes=10), now + timedelta(minutes=8)]), "suspend"),
+        (("running", True, [now + timedelta(minutes=10), now + timedelta(minutes=5)]), "idle"),
+        (("running", True, [now + timedelta(minutes=5)]), "idle"),
+        (("running", True, [now + timedelta(minutes=10), None]), "idle"),
+        (("suspended", True, [now + timedelta(minutes=3)]), "idle"),
+        (("suspended", True, [now + timedelta(seconds=90)]), "resume"),
+        (("suspended", True, [now + timedelta(minutes=10)]), "idle"),
+        (("suspended", True, []), "resume"),
+        (("suspended", False, []), "idle"),
+        (("suspended", True, [now - timedelta(minutes=1)]), "resume"),
+    ]
+    for args, expected in cases:
+        got = decide(*args, now)
+        assert got == expected, (args, got, expected)
+    print("selftest ok")
+    return 0
+
+
+def machine_rows() -> list[dict[str, str]]:
+    if not os.path.exists(DB_PATH):
+        return []
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            rows = con.execute(
+                "SELECT slug, name, machine_id, api_key FROM machines "
+                "WHERE machine_id <> '' ORDER BY name"
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    keys = ("slug", "name", "machine_id", "api_key")
+    return [dict(zip(keys, row)) for row in rows]
+
+
+def manage_machine(row: dict[str, str], fallback_key: str) -> int:
+    machine = row["machine_id"]
+    slug = row["slug"]
+    key = row.get("api_key") or fallback_key
+    if not key:
+        print(f"machine={slug} skipped: no API key")
+        return 0
+    worker_ids = worker_ids_for_machine(machine)
+
+    status, body = api("GET", f"/v1/machines/{machine}", key)
+    state = str(body.get("state") or "")
+    cooldowns, active_job = read_state(worker_ids)
+    now = utcnow()
+    manual_until = parse_ts(read_meta().get(f"vm_manual_until:{slug}"))
+    manual = bool(manual_until and manual_until > now)
+    action = "idle" if manual else decide(state, active_job, cooldowns, now)
+    parsed = [c for c in cooldowns if c is not None]
+    all_cooling = bool(cooldowns) and len(parsed) == len(cooldowns) and all(c > now for c in parsed)
+    # Paused-only workers use a far-future sentinel: they allow suspend but
+    # must not schedule an automatic wake.
+    real = [c for c in parsed if c < now + timedelta(days=300)]
+    wake_at = (
+        (min(real) - timedelta(seconds=WAKE_BEFORE)).isoformat()
+        if not manual and state in ("suspended", "suspending") and all_cooling and real
+        else ""
+    )
+    set_meta(
+        {
+            f"vm_state:{slug}": state,
+            f"vm_state_at:{slug}": now.isoformat(),
+            f"vm_wake_at:{slug}": wake_at,
+        }
+    )
+    print(
+        f"machine={slug}({machine}) state={state} active_job={active_job} "
+        f"cooldowns={cooldowns} manual={manual} action={action}"
+    )
+    if state == "running":
+        stop_suspended_workers(machine, key)
+    if action == "idle":
+        if state == "running":
+            ensure_workers(machine, key)
+        return 0
+
+    status, body = api("POST", f"/v1/machines/{machine}/{action}", key)
+    level = "info" if status in (200, 201, 202) else "error"
+    if level == "info":
+        if action == "suspend":
+            set_meta({f"vm_state:{slug}": "suspending", f"vm_wake_at:{slug}": wake_at})
+        elif action == "resume":
+            set_meta({f"vm_state:{slug}": "resuming", f"vm_wake_at:{slug}": ""})
+    message = f"VM {row['name']}: {action} -> HTTP {status}"
+    if action == "suspend" and real:
+        message += f" (all accounts cooling, earliest ends {min(real)})"
+    elif action == "suspend":
+        message += " (all accounts paused/blocked)"
+    if level == "error":
+        message += f" {json.dumps(body)[:300]}"
+    print(message)
+    add_event(message, level)
+    return 0 if level == "info" else 1
+
+
+def main(argv: list[str]) -> int:
+    if "--selftest" in argv:
+        return selftest()
+    fallback_key = os.environ.get("INSTABOX_API_KEY", "")
+    rows = machine_rows()
+    if not rows:
+        machine = os.environ.get("MACHINE_ID", "")
+        if not machine:
+            print("no machines registered")
+            return 1
+        rows = [
+            {
+                "slug": os.environ.get("INSTABOX_VM_SLUG", "instabox-rozyy"),
+                "name": os.environ.get("INSTABOX_VM_NAME", "rozyy"),
+                "machine_id": machine,
+                "api_key": fallback_key,
+            }
+        ]
+    code = 0
+    for row in rows:
+        try:
+            code |= manage_machine(row, fallback_key)
+        except Exception as exc:  # one VM failing must not skip the others
+            print(f"machine={row.get('slug')} error: {exc!r}")
+            code = 1
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

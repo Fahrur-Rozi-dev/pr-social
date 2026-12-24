@@ -1,0 +1,29 @@
+# Secrets & runtime data
+.env
+.env.*
+!.env.example
+accounts.json
+pending_assignments.json
+*.db
+*.db-wal
+*.db-shm
+dashboard/data/
+
+# Dependencies & build output
+node_modules/
+.next/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.tsbuildinfo
+next-env.d.ts
+
+# Logs & local state
+logs/
+work/
+profiles/
+*.log
+
+.DS_Store
