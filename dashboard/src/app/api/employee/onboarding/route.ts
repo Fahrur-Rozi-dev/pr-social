@@ -231,8 +231,14 @@ async function unpublishPort(key: string, machineId: string) {
   await ibFetch(key, "DELETE", `/v1/machines/${machineId}/ports/${PORT}`).catch(() => null);
 }
 
-async function cleanupVnc(key: string, machineId: string, userDataDir?: string, removeProfile = false) {
-  await unpublishPort(key, machineId);
+async function cleanupVnc(
+  key: string,
+  machineId: string,
+  userDataDir?: string,
+  removeProfile = false,
+  keepPortAndVnc = false
+) {
+  if (!keepPortAndVnc) await unpublishPort(key, machineId);
   const killBody = [
     "import os, signal, sys, time",
     "target = sys.argv[1] if len(sys.argv) > 1 else ''",
@@ -254,9 +260,11 @@ async function cleanupVnc(key: string, machineId: string, userDataDir?: string, 
   const parts = [
     "export DISPLAY=:1",
     "if [ -f /data/prsocial/work/pre-onboard-display.txt ]; then set -- $(cat /data/prsocial/work/pre-onboard-display.txt); xrandr --output \"$1\" --mode \"$2\" >/dev/null 2>&1 || true; rm -f /data/prsocial/work/pre-onboard-display.txt; fi",
-    "pkill -x x11vnc 2>/dev/null || true",
-    "pkill -f '[w]ebsockify.*6100' 2>/dev/null || true",
   ];
+  if (!keepPortAndVnc) {
+    parts.push("pkill -x x11vnc 2>/dev/null || true");
+    parts.push("pkill -f '[w]ebsockify.*6100' 2>/dev/null || true");
+  }
   if (removeProfile && userDataDir) {
     parts.push(`python3 - ${shQuote(userDataDir)} <<'PYEOF'\n${killBody}\nPYEOF`);
     parts.push("sleep 2");
@@ -279,7 +287,14 @@ async function expireIfNeeded(session: SessionRow): Promise<boolean> {
   db().prepare("UPDATE onboarding_sessions SET status = 'expired' WHERE id = ?").run(session.id);
   const machine = db().prepare("SELECT * FROM machines WHERE slug = ?").get(session.vm_slug) as MachineRow | undefined;
   if (machine) {
-    await cleanupVnc(machineKey(machine), machine.machine_id, session.user_data_dir, true).catch(() => "");
+    const otherActive = db()
+      .prepare(
+        "SELECT COUNT(*) AS c FROM onboarding_sessions WHERE vm_slug = ? AND id <> ? AND status IN ('pending','active') AND expires_at > datetime('now')"
+      )
+      .get(session.vm_slug, session.id) as { c: number };
+    await cleanupVnc(machineKey(machine), machine.machine_id, session.user_data_dir, true, otherActive.c > 0).catch(
+      () => ""
+    );
   }
   return true;
 }

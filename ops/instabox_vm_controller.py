@@ -597,7 +597,7 @@ def manage_machine(row: dict[str, str], fallback_key: str) -> int:
     return 0 if level == "info" else 1
 
 
-def has_active_onboarding(slug: str) -> bool:
+def has_active_onboarding(slug: str, exclude_id: int | None = None) -> bool:
     if not os.path.exists(DB_PATH):
         return False
     try:
@@ -605,8 +605,9 @@ def has_active_onboarding(slug: str) -> bool:
         try:
             row = con.execute(
                 "SELECT COUNT(*) FROM onboarding_sessions "
-                "WHERE vm_slug = ? AND status IN ('pending', 'active') AND expires_at > datetime('now')",
-                (slug,),
+                "WHERE vm_slug = ? AND status IN ('pending', 'active') AND expires_at > datetime('now') "
+                "AND (? IS NULL OR id <> ?)",
+                (slug, exclude_id, exclude_id),
             ).fetchone()
         finally:
             con.close()
@@ -642,7 +643,11 @@ def cleanup_expired_onboarding() -> None:
         status, body = api("GET", f"/v1/machines/{machine['machine_id']}", key)
         if str(body.get("state") or "") != "running":
             continue  # retry on a later tick once the VM is running again
-        api("DELETE", f"/v1/machines/{machine['machine_id']}/ports/6100", key)
+        # Never unpublish port 6100 / kill the VNC stack while another
+        # session is using it (both are shared per VM).
+        keep_vnc = has_active_onboarding(str(slug), exclude_id=int(session_id))
+        if not keep_vnc:
+            api("DELETE", f"/v1/machines/{machine['machine_id']}/ports/6100", key)
         if user_data_dir and "onboard-" in str(user_data_dir):
             kill_body = (
                 "import os, signal, sys, time, shutil\n"
@@ -669,10 +674,10 @@ def cleanup_expired_onboarding() -> None:
             cmd = (
                 f"python3 - {shlex.quote(str(user_data_dir))} <<'PYEOF'\n"
                 f"{kill_body}"
-                "PYEOF\n"
-                "pkill -x x11vnc 2>/dev/null || true\n"
-                "pkill -f '[w]ebsockify.*6100' 2>/dev/null || true"
+                "PYEOF"
             )
+            if not keep_vnc:
+                cmd += "\npkill -x x11vnc 2>/dev/null || true\npkill -f '[w]ebsockify.*6100' 2>/dev/null || true"
             exec_status, _ = api(
                 "POST",
                 f"/v1/machines/{machine['machine_id']}/exec",
