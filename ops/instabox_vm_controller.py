@@ -325,6 +325,47 @@ def stop_non_desired_workers(machine: str, key: str, rows: list[dict], desired: 
         print(f"rotation: released {len(stops)} worker(s) on {machine}")
 
 
+def idle_close_browsers(machine: str, key: str) -> None:
+    """No desired workers: kill Chrome entirely so an idle VM costs no RAM.
+    Workers relaunched later reopen their browser via ensure_chrome."""
+    script = (
+        "import os, signal, time\n"
+        "pids = []\n"
+        "for pid in os.listdir('/proc'):\n"
+        "    if not pid.isdigit():\n"
+        "        continue\n"
+        "    try:\n"
+        "        args = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\\0')\n"
+        "        if not args or b'chrom' not in args[0].lower():\n"
+        "            continue\n"
+        "        if any(a.startswith(b'--type=') for a in args):\n"
+        "            continue\n"
+        "        pids.append(pid)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "for pid in pids:\n"
+        "    try: os.kill(int(pid), signal.SIGTERM)\n"
+        "    except OSError: pass\n"
+        "time.sleep(2)\n"
+        "for pid in pids:\n"
+        "    try: os.kill(int(pid), signal.SIGKILL)\n"
+        "    except OSError: pass\n"
+        "print('closed browsers', pids)\n"
+    )
+    cmd = f"python3 - <<'PYEOF'\n{script}PYEOF"
+    status, body = api(
+        "POST",
+        f"/v1/machines/{machine}/exec",
+        key,
+        {"cmd": cmd, "timeoutSeconds": 120},
+        timeout=150,
+    )
+    if status not in (200, 201, 202):
+        print(f"idle_close_browsers failed: HTTP {status} {json.dumps(body)[:200]}")
+    else:
+        print(f"idle_close_browsers on {machine}")
+
+
 def ensure_workers(machine: str, key: str, accounts: list[dict] | None = None) -> None:
     """Start one worker per bound account; start_worker.sh is idempotent and caps."""
     if accounts is None:
@@ -573,6 +614,8 @@ def manage_machine(row: dict[str, str], fallback_key: str) -> int:
         desired_accounts = [r for r in rows if r["worker_id"] in set(desired_ids)]
         stop_non_desired_workers(machine, key, rows, set(desired_ids))
         print(f"rotation desired={len(desired_ids)}/{len(rows)} on {slug}")
+        if not desired_ids and not manual and not has_active_onboarding(slug):
+            idle_close_browsers(machine, key)
     if action == "idle":
         if state == "running":
             ensure_workers(machine, key, desired_accounts)
