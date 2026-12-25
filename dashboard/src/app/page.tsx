@@ -242,6 +242,15 @@ function usd(value: number) {
   return "$" + (Math.abs(value) >= 1 ? value.toFixed(2) : value.toFixed(4));
 }
 
+const USD_IDR = 18000;
+
+function idr(value: number) {
+  const v = value * USD_IDR;
+  if (!v) return "Rp0";
+  if (Math.abs(v) >= 1000) return "Rp" + Math.round(v).toLocaleString("id-ID");
+  return "Rp" + v.toFixed(2).replace(".", ",");
+}
+
 function linkedAgeLabel(iso: string | null, now: number) {
   if (!iso || !now) return "";
   const days = Math.max(0, Math.floor((now - Date.parse(iso)) / 86400000));
@@ -759,7 +768,8 @@ export default function Home() {
     setBusy(true);
     setNotice("");
     try {
-      const amount = withdrawAmount.trim() ? Number(withdrawAmount) : undefined;
+      const amountIdr = withdrawAmount.trim() ? Number(withdrawAmount) : undefined;
+      const amount = amountIdr == null ? undefined : amountIdr / USD_IDR;
       await api("/api/employee/withdraw", {
         method: "POST",
         body: JSON.stringify({ amount, destination: payoutDestination.trim() }),
@@ -1101,13 +1111,13 @@ export default function Home() {
       <section className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4">
         <StatCard
           label="Earnings today"
-          value={usd(totals.today)}
-          sub={`${usd(totals.week)} · 7 hari terakhir`}
+          value={state.me?.role === "employee" ? idr(totals.today) : usd(totals.today)}
+          sub={`${state.me?.role === "employee" ? idr(totals.week) : usd(totals.week)} · 7 hari terakhir`}
           accent="emerald"
         />
         <StatCard
           label="All-time earnings"
-          value={usd(totals.total)}
+          value={state.me?.role === "employee" ? idr(totals.total) : usd(totals.total)}
           sub={`${totals.settled} task settled`}
           accent="indigo"
         />
@@ -1133,14 +1143,14 @@ export default function Home() {
         <section className="glass mt-6 rounded-2xl p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h2 className="text-sm font-semibold text-zinc-100">Komisi saya (40%)</h2>
+              <h2 className="text-sm font-semibold text-zinc-100">Komisi saya</h2>
 
             </div>
             <div className="text-right">
               <p className="text-[11px] uppercase tracking-wider text-zinc-500">Bisa ditarik</p>
-              <p className="font-mono text-2xl font-semibold text-emerald-300">{usd(state.payout.withdrawable)}</p>
+              <p className="font-mono text-2xl font-semibold text-emerald-300">{idr(state.payout.withdrawable)}</p>
               <p className="mt-0.5 font-mono text-[11px] text-zinc-500">
-                pending {usd(state.payout.pending)} · sudah dibayar {usd(state.payout.paid)}
+                pending {idr(state.payout.pending)} · sudah dibayar {idr(state.payout.paid)}
               </p>
             </div>
           </div>
@@ -1155,12 +1165,12 @@ export default function Home() {
               />
             </div>
             <div>
-              <label className={labelCls}>Nominal ($)</label>
+              <label className={labelCls}>Nominal (Rp)</label>
               <input
                 className={inputCls}
                 type="number"
-                min="0.1"
-                step="0.0001"
+                min="1800"
+                step="100"
                 value={withdrawAmount}
                 onChange={(e) => setWithdrawAmount(e.target.value)}
                 placeholder="semua saldo"
@@ -1181,7 +1191,7 @@ export default function Home() {
             <div className="mt-4 space-y-1.5">
               {state.withdrawals.slice(0, 5).map((w) => (
                 <div key={w.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-white/[0.06] bg-white/[0.03] px-3 py-2 text-[11px]">
-                  <span className="font-mono text-zinc-200">{usd(w.amount)}</span>
+                  <span className="font-mono text-zinc-200">{idr(w.amount)}</span>
                   <Pill label={w.status} tone={w.status} />
                   <span className="min-w-0 flex-1 truncate text-zinc-500">{w.destination}</span>
                   <span className="text-zinc-600">{w.created_at}</span>
@@ -1247,33 +1257,32 @@ export default function Home() {
                 key={a.id}
                 className={`glass min-w-0 overflow-hidden rounded-2xl ${a.status === "suspended" ? "ring-1 ring-rose-500/40" : ""}`}
               >
-                {/* Identity + actions */}
-                <div className="flex items-start justify-between gap-3 px-4 pt-4">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-indigo-500/30 to-cyan-400/20 text-sm font-semibold text-indigo-200 ring-1 ring-white/10">
-                      @
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <p className="truncate text-sm font-semibold text-zinc-50">@{a.ig_username}</p>
-                        {a.ps_linked_at && now ? (
-                          <span className="shrink-0">
-                            <Pill
-                              label={linkedAgeLabel(a.ps_linked_at, now)}
-                              tone="queued"
-                              title={`Di-link ke pr.social ${a.ps_linked_at.slice(0, 10)}`}
-                            />
-                          </span>
-                        ) : null}
-                      </div>
-                      <p className="truncate font-mono text-[10px] text-zinc-500" title={`${a.name} · ${a.worker_id || "tanpa worker"}`}>
-                        {a.name !== a.ig_username ? `${a.name} · ` : ""}
-                        {a.worker_id || "tanpa worker"}
-                        {a.employee_name ? ` · ${a.employee_name}` : ""}
-                      </p>
-                    </div>
+                {/* Username on its own top line, then meta + actions */}
+                <div className="px-4 pt-4">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <p className="truncate text-base font-semibold tracking-tight text-zinc-50">
+                      @{a.ig_username}
+                    </p>
+                    {a.ps_linked_at && now ? (
+                      <span className="shrink-0">
+                        <Pill
+                          label={linkedAgeLabel(a.ps_linked_at, now)}
+                          tone="queued"
+                          title={`Di-link ke pr.social ${a.ps_linked_at.slice(0, 10)}`}
+                        />
+                      </span>
+                    ) : null}
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                    <p
+                      className="min-w-0 truncate font-mono text-[10px] text-zinc-500"
+                      title={`${a.name} · ${a.worker_id || "tanpa worker"}`}
+                    >
+                      {a.name !== a.ig_username ? `${a.name} · ` : ""}
+                      {a.worker_id || "tanpa worker"}
+                      {a.employee_name ? ` · ${a.employee_name}` : ""}
+                    </p>
+                    <div className="flex shrink-0 items-center gap-1.5">
                     <button
                       disabled={busy || a.status === "suspended"}
                       onClick={() => void runVerify(a)}
@@ -1288,6 +1297,7 @@ export default function Home() {
                     <button disabled={busy} onClick={() => void deleteAccount(a.id, a.name)} className="rounded-lg border border-rose-400/20 bg-rose-400/10 px-2.5 py-1.5 text-[11px] text-rose-300 transition hover:bg-rose-400/20">
                       Hapus
                     </button>
+                    </div>
                   </div>
                 </div>
 
@@ -1371,9 +1381,9 @@ export default function Home() {
 
                 {/* Earnings */}
                 <div className="mx-4 mt-3 grid grid-cols-3 gap-1.5 sm:gap-2">
-                  <MiniStat label="Today" value={usd(earnings?.today ?? 0)} />
-                  <MiniStat label="7 days" value={usd(earnings?.week ?? 0)} />
-                  <MiniStat label="All time" value={usd(earnings?.total ?? 0)} />
+                  <MiniStat label="Today" value={state.me?.role === "employee" ? idr(earnings?.today ?? 0) : usd(earnings?.today ?? 0)} />
+                  <MiniStat label="7 days" value={state.me?.role === "employee" ? idr(earnings?.week ?? 0) : usd(earnings?.week ?? 0)} />
+                  <MiniStat label="All time" value={state.me?.role === "employee" ? idr(earnings?.total ?? 0) : usd(earnings?.total ?? 0)} />
                 </div>
 
                 {/* Meta footer */}
