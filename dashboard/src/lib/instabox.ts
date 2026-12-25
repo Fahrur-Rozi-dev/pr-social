@@ -13,6 +13,7 @@ export type VmStats = {
   memTotal: number | null;
   diskTotal: number | null;
   diskGiB: number | null;
+  diskFreeGiB: number | null;
   netIn: number | null;
   netOut: number | null;
   runStartedAt: string | null;
@@ -69,6 +70,27 @@ export async function getVmStats(database: Database.Database): Promise<Record<st
         ibGet(`/v1/machines/${machine.machine_id}`, key),
         ibGet(`/v1/machines/${machine.machine_id}/metrics`, key),
       ]);
+      // Free disk gates account creation (accounts are disk-bound, not count-bound).
+      let diskFreeGiB: number | null = null;
+      try {
+        const execRes = await fetch(`${API_BASE}/v1/machines/${machine.machine_id}/exec`, {
+          method: "POST",
+          headers: {
+            "X-API-Key": key,
+            "Content-Type": "application/json",
+            "Idempotency-Key": crypto.randomUUID(),
+          },
+          body: JSON.stringify({ cmd: "df -BG /data | tail -1", timeoutSeconds: 30 }),
+          signal: AbortSignal.timeout(45000),
+          cache: "no-store",
+        });
+        const execJson = (await execRes.json().catch(() => ({}))) as { stdout?: string };
+        const fields = String(execJson.stdout || "").trim().split(/\s+/);
+        const avail = fields[3] ? parseInt(fields[3], 10) : NaN;
+        if (Number.isFinite(avail)) diskFreeGiB = avail;
+      } catch {
+        /* keep null: creation gates only on a known low disk */
+      }
       const samples = (metrics.metrics as MetricsSample[]) || [];
       const last = samples[samples.length - 1] || {};
       const lastNet =
@@ -84,6 +106,7 @@ export async function getVmStats(database: Database.Database): Promise<Record<st
         memTotal: last.memTotal ?? (spec.memMiB ? spec.memMiB * 1024 * 1024 : null),
         diskTotal: last.diskTotal ?? null,
         diskGiB: storage.sizeGiB ?? null,
+        diskFreeGiB,
         netIn: lastNet.netInBytesPerSec ?? null,
         netOut: lastNet.netOutBytesPerSec ?? null,
         runStartedAt: detail.runStartedAt ? String(detail.runStartedAt) : null,

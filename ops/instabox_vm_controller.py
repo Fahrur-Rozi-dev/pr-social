@@ -188,9 +188,147 @@ def stop_suspended_workers(machine: str, key: str) -> None:
         print(f"stop_suspended_workers failed: HTTP {status} {json.dumps(body)[:200]}")
 
 
-def ensure_workers(machine: str, key: str) -> None:
+def rotation_rows(slug: str) -> list[dict]:
+    """Active accounts on a VM with their pending jobs and action cooldowns."""
+    if not os.path.exists(DB_PATH):
+        return []
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            accounts = con.execute(
+                "SELECT id, name, ig_username, worker_id, profile_path, profile_dir, opencli_context_id "
+                "FROM accounts WHERE vm_slug = ? AND status = 'active' "
+                "AND worker_id IS NOT NULL AND worker_id <> '' AND opencli_context_id <> '' ORDER BY id",
+                (slug,),
+            ).fetchall()
+            if not accounts:
+                return []
+            ids = [row[0] for row in accounts]
+            marks = ",".join("?" for _ in ids)
+            jobs: dict[int, list[dict]] = {}
+            for account_id, status, action, created_at in con.execute(
+                f"SELECT account_id, status, action, created_at FROM jobs "
+                f"WHERE account_id IN ({marks}) AND status IN ('queued', 'running', 'waiting')",
+                ids,
+            ):
+                jobs.setdefault(int(account_id), []).append(
+                    {"status": status, "action": action, "created_at": created_at or ""}
+                )
+            cooldowns = {
+                str(wid): (parse_ts(follow), parse_ts(like))
+                for wid, follow, like in con.execute(
+                    f"SELECT id, follow_cooldown_until, like_cooldown_until FROM workers WHERE id IN ({marks})",
+                    [row[3] for row in accounts],
+                )
+            }
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    rows = []
+    for account_id, name, ig, worker_id, profile_path, profile_dir, context_id in accounts:
+        follow_until, like_until = cooldowns.get(str(worker_id), (None, None))
+        rows.append(
+            {
+                "account_id": int(account_id),
+                "name": name,
+                "ig_username": ig,
+                "worker_id": worker_id,
+                "profile_path": profile_path,
+                "profile_dir": profile_dir,
+                "opencli_context_id": context_id,
+                "follow_until": follow_until,
+                "like_until": like_until,
+                "jobs": jobs.get(int(account_id), []),
+            }
+        )
+    return rows
+
+
+def pick_desired_workers(rows: list[dict], now: datetime, limit: int = 20) -> list[str]:
+    """Top-N workers with a runnable job: running first, then oldest queued."""
+    scored = []
+    for row in rows:
+        ready = []
+        for job in row["jobs"]:
+            until = row["follow_until"] if job["action"] == "follow" else row["like_until"]
+            if until is not None and until > now:
+                continue
+            ready.append(job)
+        if not ready:
+            continue
+        tier = 0 if any(j["status"] in ("running", "waiting") for j in ready) else 1
+        oldest = min(j["created_at"] or "" for j in ready)
+        scored.append(((tier, oldest, int(row["account_id"])), row["worker_id"]))
+    scored.sort(key=lambda item: item[0])
+    return [worker_id for _, worker_id in scored[:limit]]
+
+
+def stop_non_desired_workers(machine: str, key: str, rows: list[dict], desired: set[str]) -> None:
+    """Free slots: stop workers with no runnable job (close tab / instance)."""
+    stops = [
+        {
+            "worker_id": row["worker_id"],
+            "context_id": row["opencli_context_id"],
+            "user_data_dir": row["profile_path"],
+            "dedicated": "onboard-" in str(row["profile_path"]),
+        }
+        for row in rows
+        if row["worker_id"] not in desired
+    ]
+    if not stops:
+        return
+    script = (
+        "import json, os, signal, subprocess, time\n"
+        "data = json.loads(os.environ['STOPS'])\n"
+        "stop_ids = {d['worker_id'] for d in data}\n"
+        "dedicated = {d['user_data_dir'] for d in data if d['dedicated']}\n"
+        "env = {**os.environ, 'DISPLAY': ':1'}\n"
+        "for d in data:\n"
+        "    if not d['dedicated'] and d['context_id']:\n"
+        "        try:\n"
+        "            subprocess.run(['opencli', '--profile', d['context_id'], 'browser', 'close', '--session', 'api-' + d['context_id']], capture_output=True, timeout=20, env=env)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "pids = []\n"
+        "for pid in os.listdir('/proc'):\n"
+        "    if not pid.isdigit():\n"
+        "        continue\n"
+        "    try:\n"
+        "        args = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\\0')\n"
+        "        envmap = dict(x.split(b'=', 1) for x in open(f'/proc/{pid}/environ', 'rb').read().split(b'\\0') if b'=' in x)\n"
+        "        wid = envmap.get(b'WORKER_ID', b'').decode()\n"
+        "        if wid in stop_ids or any(f'--user-data-dir={d}'.encode() in args for d in dedicated):\n"
+        "            pids.append(pid)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "for pid in pids:\n"
+        "    try: os.kill(int(pid), signal.SIGTERM)\n"
+        "    except OSError: pass\n"
+        "time.sleep(2)\n"
+        "for pid in pids:\n"
+        "    try: os.kill(int(pid), signal.SIGKILL)\n"
+        "    except OSError: pass\n"
+        "print('stopped', sorted(stop_ids))\n"
+    )
+    cmd = f"STOPS={shlex.quote(json.dumps(stops))} python3 - <<'PYEOF'\n{script}PYEOF"
+    status, body = api(
+        "POST",
+        f"/v1/machines/{machine}/exec",
+        key,
+        {"cmd": cmd, "timeoutSeconds": 180},
+        timeout=200,
+    )
+    if status not in (200, 201, 202):
+        print(f"stop_non_desired failed: HTTP {status} {json.dumps(body)[:200]}")
+    else:
+        print(f"rotation: released {len(stops)} worker(s) on {machine}")
+
+
+def ensure_workers(machine: str, key: str, accounts: list[dict] | None = None) -> None:
     """Start one worker per bound account; start_worker.sh is idempotent and caps."""
-    accounts = vm_accounts(machine)
+    if accounts is None:
+        accounts = vm_accounts(machine)
     if not accounts:
         return
     lines = []
@@ -342,6 +480,30 @@ def selftest() -> int:
     for args, expected in cases:
         got = decide(*args, now)
         assert got == expected, (args, got, expected)
+
+    def row(aid, wid, jobs, follow_until=None, like_until=None):
+        return {
+            "account_id": aid,
+            "worker_id": wid,
+            "follow_until": follow_until,
+            "like_until": like_until,
+            "jobs": jobs,
+        }
+
+    def job(status, action, created):
+        return {"status": status, "action": action, "created_at": created}
+
+    rows = [
+        row(1, "w-cooling", [job("running", "follow", "2026-01-01 00:00:00")], follow_until=now + timedelta(hours=2)),
+        row(2, "w-ready", [job("queued", "follow", "2026-01-01 01:00:00")]),
+        row(3, "w-nojob", []),
+        row(4, "w-running", [job("running", "like", "2026-01-01 02:00:00")]),
+        row(5, "w-like-ready", [job("queued", "like", "2026-01-01 03:00:00")], follow_until=now + timedelta(hours=2)),
+    ]
+    assert pick_desired_workers(rows, now) == ["w-running", "w-ready", "w-like-ready"], pick_desired_workers(rows, now)
+    many = [row(i, f"w{i}", [job("queued", "follow", f"2026-01-01 00:{i:02d}:00")]) for i in range(25)]
+    assert len(pick_desired_workers(many, now)) == 20
+    assert pick_desired_workers(many, now)[0] == "w0"
     print("selftest ok")
     return 0
 
@@ -403,11 +565,17 @@ def manage_machine(row: dict[str, str], fallback_key: str) -> int:
         f"machine={slug}({machine}) state={state} active_job={active_job} "
         f"cooldowns={cooldowns} manual={manual} action={action}"
     )
+    desired_accounts: list[dict] | None = None
     if state == "running":
         stop_suspended_workers(machine, key)
+        rows = rotation_rows(slug)
+        desired_ids = pick_desired_workers(rows, now)
+        desired_accounts = [r for r in rows if r["worker_id"] in set(desired_ids)]
+        stop_non_desired_workers(machine, key, rows, set(desired_ids))
+        print(f"rotation desired={len(desired_ids)}/{len(rows)} on {slug}")
     if action == "idle":
         if state == "running":
-            ensure_workers(machine, key)
+            ensure_workers(machine, key, desired_accounts)
         return 0
 
     status, body = api("POST", f"/v1/machines/{machine}/{action}", key)

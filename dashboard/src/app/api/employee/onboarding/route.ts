@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { userFromRequest, type SessionUser } from "@/lib/auth";
 import { addEvent, db, type MachineRow } from "@/lib/db";
+import { getVmStats } from "@/lib/instabox";
 
 const IB_BASE = "https://api.instabox.sh";
 const PS_BASE = "https://api.pr.social/api/v1";
@@ -8,8 +9,8 @@ const PS_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/159.0 Safari/537.36";
 const PORT = 6100;
 const SESSION_MINUTES = 30;
-const MAX_PER_VM = 20;
-const MAX_PER_EMPLOYEE = 20;
+// Accounts are bounded by VM disk (keep >= 1 GiB free), not by a count.
+const MIN_FREE_GB = 1;
 
 type SessionRow = {
   id: number;
@@ -340,11 +341,12 @@ export async function POST(req: NextRequest) {
     const slug = String(body.vm || "").trim();
     const machine = db().prepare("SELECT * FROM machines WHERE slug = ?").get(slug) as MachineRow | undefined;
     if (!machine) return NextResponse.json({ error: "vm not found" }, { status: 404 });
-    const vmCount = (
-      db().prepare("SELECT COUNT(*) AS c FROM accounts WHERE vm_slug = ?").get(slug) as { c: number }
-    ).c;
-    if (vmCount >= MAX_PER_VM) {
-      return NextResponse.json({ error: `VM ${slug} penuh (${vmCount}/${MAX_PER_VM})` }, { status: 400 });
+    const freeDisk = (await getVmStats(db()))[slug]?.diskFreeGiB;
+    if (freeDisk != null && freeDisk < MIN_FREE_GB) {
+      return NextResponse.json(
+        { error: `Disk VM ${slug} tersisa ${freeDisk} GB (minimum ${MIN_FREE_GB} GB)` },
+        { status: 400 }
+      );
     }
     // Expired sessions are cleaned up (profile dir + port + VNC) by the VM
     // controller tick; here we only ignore them via the expiry checks below.
@@ -481,14 +483,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "belum terdeteksi login, selesaikan login dulu" }, { status: 400 });
     }
     const employeeId = session.employee_id;
-    if (employeeId) {
-      const count = (
-        db().prepare("SELECT COUNT(*) AS c FROM accounts WHERE employee_id = ?").get(employeeId) as { c: number }
-      ).c;
-      if (count >= MAX_PER_EMPLOYEE) {
-        return NextResponse.json({ error: `Batas ${MAX_PER_EMPLOYEE} akun tercapai` }, { status: 400 });
-      }
-    }
     const existing = db().prepare("SELECT id FROM accounts WHERE ig_username = ?").get(username) as
       | { id: number }
       | undefined;

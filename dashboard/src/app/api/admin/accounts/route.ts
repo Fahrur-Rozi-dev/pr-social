@@ -1,9 +1,10 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
 import { userFromRequest } from "@/lib/auth";
 import { addEvent, db, publicAccount, type AccountRow, type MachineRow } from "@/lib/db";
+import { getVmStats } from "@/lib/instabox";
 
-const MAX_ACCOUNTS_PER_EMPLOYEE = 20;
-const MAX_ACCOUNTS_PER_VM = 20;
+// Accounts are bounded by VM disk (keep >= 1 GiB free), not by a count.
+const MIN_FREE_GB = 1;
 
 export async function GET(req: NextRequest) {
   const user = userFromRequest(req);
@@ -71,25 +72,12 @@ export async function POST(req: NextRequest) {
   }
 
   if (!existing) {
-    const vmCount = (
-      db().prepare("SELECT COUNT(*) AS c FROM accounts WHERE vm_slug = ?").get(vmSlug) as { c: number }
-    ).c;
-    if (vmCount >= MAX_ACCOUNTS_PER_VM) {
+    const free = (await getVmStats(db()))[vmSlug]?.diskFreeGiB;
+    if (free != null && free < MIN_FREE_GB) {
       return NextResponse.json(
-        { error: `VM ${vmSlug} penuh (${vmCount}/${MAX_ACCOUNTS_PER_VM})` },
+        { error: `Disk VM ${vmSlug} tersisa ${free} GB (minimum ${MIN_FREE_GB} GB)` },
         { status: 400 }
       );
-    }
-    if (employeeId) {
-      const empCount = (
-        db().prepare("SELECT COUNT(*) AS c FROM accounts WHERE employee_id = ?").get(employeeId) as { c: number }
-      ).c;
-      if (empCount >= MAX_ACCOUNTS_PER_EMPLOYEE) {
-        return NextResponse.json(
-          { error: `Batas ${MAX_ACCOUNTS_PER_EMPLOYEE} akun per karyawan tercapai` },
-          { status: 400 }
-        );
-      }
     }
   }
 

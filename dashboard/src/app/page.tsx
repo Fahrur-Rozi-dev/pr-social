@@ -141,6 +141,7 @@ type VmStats = {
   memTotal: number | null;
   diskTotal: number | null;
   diskGiB: number | null;
+  diskFreeGiB: number | null;
   netIn: number | null;
   netOut: number | null;
   runStartedAt: string | null;
@@ -838,7 +839,12 @@ export default function Home() {
     setObDetected(null);
     setObCopied(false);
     setObSession(null);
-    setObVm(state.machines.find((m) => (m.slots_used ?? 0) < 20)?.slug || state.machines[0]?.slug || "");
+    setObVm(
+      state.machines.find((m) => {
+        const free = state.vm_stats[m.slug]?.diskFreeGiB;
+        return free == null || free >= 1;
+      })?.slug || state.machines[0]?.slug || ""
+    );
     setNotice("");
     setOnboardingOpen(true);
   }
@@ -1463,7 +1469,14 @@ export default function Home() {
                   />
                 </div>
                 <div className="mt-3 grid grid-cols-3 gap-1.5 sm:gap-2">
-                  <MiniStat label="Disk" value={vm?.diskGiB != null ? `${vm.diskGiB} GB` : "-"} />
+                  <MiniStat
+                    label="Disk bebas"
+                    value={
+                      vm?.diskFreeGiB != null
+                        ? `${vm.diskFreeGiB} GB${vm.diskGiB != null ? ` / ${vm.diskGiB} GB` : ""}`
+                        : "-"
+                    }
+                  />
                   <MiniStat label="Net in" value={fmtRate(vm?.netIn ?? null)} />
                   <MiniStat label="Net out" value={fmtRate(vm?.netOut ?? null)} />
                 </div>
@@ -1755,8 +1768,20 @@ export default function Home() {
                   <select className={inputCls} value={obVm} onChange={(e) => setObVm(e.target.value)} required>
                     <option value="">Pilih VM…</option>
                     {state.machines.map((m) => (
-                      <option key={m.slug} value={m.slug} disabled={(m.slots_used ?? 0) >= 20}>
-                        {m.name} ({m.slug}) — {m.slots_used ?? 0}/20{(m.slots_used ?? 0) >= 20 ? " (penuh)" : ""}
+                      <option
+                        key={m.slug}
+                        value={m.slug}
+                        disabled={
+                          state.vm_stats[m.slug]?.diskFreeGiB != null &&
+                          (state.vm_stats[m.slug]?.diskFreeGiB as number) < 1
+                        }
+                      >
+                        {m.name} ({m.slug}) — disk{" "}
+                        {state.vm_stats[m.slug]?.diskFreeGiB ?? "?"} GB
+                        {state.vm_stats[m.slug]?.diskFreeGiB != null &&
+                        (state.vm_stats[m.slug]?.diskFreeGiB as number) < 1
+                          ? " (penuh)"
+                          : ""}
                       </option>
                     ))}
                   </select>
@@ -1899,8 +1924,20 @@ export default function Home() {
                 <select className={inputCls} value={accountForm.vm} onChange={(e) => setAccountForm({ ...accountForm, vm: e.target.value })} required>
                   <option value="">Pilih VM…</option>
                   {state.machines.map((m) => (
-                    <option key={m.slug} value={m.slug} disabled={(m.slots_used ?? 0) >= 20}>
-                      {m.name} ({m.slug}) — {m.slots_used ?? 0}/20{(m.slots_used ?? 0) >= 20 ? " (penuh)" : ""}
+                    <option
+                      key={m.slug}
+                      value={m.slug}
+                      disabled={
+                        state.vm_stats[m.slug]?.diskFreeGiB != null &&
+                        (state.vm_stats[m.slug]?.diskFreeGiB as number) < 1
+                      }
+                    >
+                      {m.name} ({m.slug}) — disk{" "}
+                      {state.vm_stats[m.slug]?.diskFreeGiB ?? "?"} GB
+                      {state.vm_stats[m.slug]?.diskFreeGiB != null &&
+                      (state.vm_stats[m.slug]?.diskFreeGiB as number) < 1
+                        ? " (penuh)"
+                        : ""}
                     </option>
                   ))}
                 </select>
