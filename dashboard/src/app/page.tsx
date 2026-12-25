@@ -163,6 +163,7 @@ type State = {
   withdrawals: Withdraw[];
   payout: Payout | null;
   payout_destination: string;
+  onboarding: { id: number; vm: string; expiresAt: string } | null;
 };
 
 const emptyState: State = {
@@ -180,6 +181,7 @@ const emptyState: State = {
   withdrawals: [],
   payout: null,
   payout_destination: "",
+  onboarding: null,
 };
 
 const TONES: Record<string, string> = {
@@ -469,6 +471,7 @@ export default function Home() {
         payout: data.payout ?? null,
         payout_destination: data.payout_destination ?? "",
         me: data.me ?? null,
+        onboarding: data.onboarding ?? null,
       });
       setAuthed(true);
     } catch {
@@ -835,7 +838,7 @@ export default function Home() {
     }
   }
 
-  function openOnboarding() {
+  async function openOnboarding() {
     setObDetected(null);
     setObCopied(false);
     setObSession(null);
@@ -847,17 +850,34 @@ export default function Home() {
     );
     setNotice("");
     setOnboardingOpen(true);
+    try {
+      const res = await api<{
+        session: { id: number; vm: string; novncUrl: string; vncPassword: string; expiresAt: string } | null;
+      }>("/api/employee/onboarding", { method: "POST", body: JSON.stringify({ action: "current" }) });
+      if (res.session) {
+        setObSession({
+          id: res.session.id,
+          vm: res.session.vm,
+          novncUrl: res.session.novncUrl,
+          vncPassword: res.session.vncPassword,
+          expiresAt: res.session.expiresAt,
+        });
+        setObVm(res.session.vm);
+      }
+    } catch {
+      /* wizard step 1 still usable */
+    }
   }
 
   async function startOnboarding() {
     setBusy(true);
     setNotice("");
     try {
-      const res = await api<{ sessionId: number; novncUrl: string; vncPassword: string; expiresAt: string }>(
+      const res = await api<{ sessionId: number; vm?: string; novncUrl: string; vncPassword: string; expiresAt: string }>(
         "/api/employee/onboarding",
         { method: "POST", body: JSON.stringify({ action: "start", vm: obVm }) }
       );
-      setObSession({ id: res.sessionId, vm: obVm, novncUrl: res.novncUrl, vncPassword: res.vncPassword, expiresAt: res.expiresAt });
+      setObSession({ id: res.sessionId, vm: res.vm || obVm, novncUrl: res.novncUrl, vncPassword: res.vncPassword, expiresAt: res.expiresAt });
       setObDetected(null);
       setObCopied(false);
     } catch (err) {
@@ -1040,7 +1060,7 @@ export default function Home() {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button onClick={openOnboarding} className="inline-flex items-center justify-center rounded-xl bg-gradient-to-r from-indigo-500 to-violet-500 px-3 py-1.5 text-xs font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:brightness-110">
+          <button onClick={() => void openOnboarding()} className="inline-flex items-center justify-center rounded-xl bg-gradient-to-r from-indigo-500 to-violet-500 px-3 py-1.5 text-xs font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:brightness-110">
             + Tambah akun
           </button>
           {state.me ? (
@@ -1061,6 +1081,21 @@ export default function Home() {
         <p className="mt-4 rounded-xl border border-amber-400/20 bg-amber-400/10 px-3 py-2 text-sm text-amber-200">
           {notice}
         </p>
+      ) : null}
+
+      {state.onboarding && !onboardingOpen ? (
+        <div className="glass mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border-amber-400/25 px-4 py-3">
+          <p className="flex min-w-0 items-center gap-2 text-sm text-amber-100">
+            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-amber-300" />
+            <span className="truncate">
+              Sesi onboarding aktif di <span className="font-semibold">{state.onboarding.vm}</span> — berakhir{" "}
+              <span className="font-mono text-xs">{state.onboarding.expiresAt}</span>
+            </span>
+          </p>
+          <button onClick={() => void openOnboarding()} className={primaryBtn}>
+            Lanjutkan sesi
+          </button>
+        </div>
       ) : null}
 
       <section className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4">

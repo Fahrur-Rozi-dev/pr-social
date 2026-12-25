@@ -365,11 +365,19 @@ export async function POST(req: NextRequest) {
     // controller tick; here we only ignore them via the expiry checks below.
     const mine = db()
       .prepare(
-        "SELECT id FROM onboarding_sessions WHERE status IN ('pending','active') AND expires_at > datetime('now') AND employee_id IS ? LIMIT 1"
+        "SELECT * FROM onboarding_sessions WHERE status IN ('pending','active') AND expires_at > datetime('now') AND employee_id IS ? ORDER BY id DESC LIMIT 1"
       )
-      .get(user.role === "employee" ? user.id : null) as { id: number } | undefined;
-    if (mine && user.role === "employee") {
-      return NextResponse.json({ error: "kamu masih punya sesi onboarding aktif", sessionId: mine.id }, { status: 409 });
+      .get(user.role === "employee" ? user.id : null) as SessionRow | undefined;
+    if (mine) {
+      // Resume instead of dead-ending: the wizard closed but the session lives.
+      return NextResponse.json({
+        sessionId: mine.id,
+        vm: mine.vm_slug,
+        novncUrl: mine.token_url,
+        vncPassword: mine.vnc_password,
+        expiresAt: mine.expires_at,
+        resumed: true,
+      });
     }
     const vmBusy = db()
       .prepare(
@@ -440,6 +448,25 @@ export async function POST(req: NextRequest) {
         { status: 500 }
       );
     }
+  }
+
+  if (action === "current") {
+    const row = db()
+      .prepare(
+        "SELECT * FROM onboarding_sessions WHERE status IN ('pending','active') AND expires_at > datetime('now') AND employee_id IS ? ORDER BY id DESC LIMIT 1"
+      )
+      .get(user.role === "employee" ? user.id : null) as SessionRow | undefined;
+    return NextResponse.json({
+      session: row
+        ? {
+            id: row.id,
+            vm: row.vm_slug,
+            novncUrl: row.token_url,
+            vncPassword: row.vnc_password,
+            expiresAt: row.expires_at,
+          }
+        : null,
+    });
   }
 
   const sessionId = Number(body.sessionId || 0);

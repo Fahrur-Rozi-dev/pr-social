@@ -119,6 +119,11 @@ export async function GET(req: NextRequest) {
           .all()
   ) as WithdrawRow[];
   const payout = isEmployee ? employeePayout(database, user.id) : null;
+  const activeOnboarding = database
+    .prepare(
+      "SELECT id, vm_slug, expires_at FROM onboarding_sessions WHERE status IN ('pending','active') AND expires_at > datetime('now') AND employee_id IS ? ORDER BY id DESC LIMIT 1"
+    )
+    .get(isEmployee ? user.id : null) as { id: number; vm_slug: string; expires_at: string } | undefined;
   const meRow = isEmployee
     ? (database.prepare("SELECT payout_destination FROM users WHERE id = ?").get(user.id) as
         | { payout_destination: string }
@@ -143,5 +148,8 @@ export async function GET(req: NextRequest) {
     withdrawals,
     payout,
     payout_destination: meRow?.payout_destination || "",
+    onboarding: activeOnboarding
+      ? { id: activeOnboarding.id, vm: activeOnboarding.vm_slug, expiresAt: activeOnboarding.expires_at }
+      : null,
   });
 }
