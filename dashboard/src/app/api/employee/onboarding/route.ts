@@ -192,21 +192,26 @@ for prof in profiles:
     sess = 'probe-' + ctx
     run(['opencli', '--profile', ctx, 'browser', 'open', 'https://www.instagram.com/', '--session', sess])
     time.sleep(4)
-    eval_out = run(['opencli', '--profile', ctx, 'browser', 'eval', '--session', sess, "(()=>JSON.stringify({url: location.href, links: [...document.querySelectorAll('nav a')].map(a => a.getAttribute('href')).filter(h => h && h.startsWith('/'))}))()"])
-    eval_data = parse_json(eval_out)
-    inner = {}
-    if isinstance(eval_data.get('data'), str):
-        try:
-            inner = json.loads(eval_data['data'])
-        except Exception:
-            inner = {}
+    state_out = run(['opencli', '--profile', ctx, 'browser', 'state', '--session', sess])
+    state_data = parse_json(state_out)
+    snap = ((state_data.get('data') or {}).get('snapshot') or '') if isinstance(state_data.get('data'), dict) else ''
+    haystack = snap or state_out
     username = ''
-    for href in inner.get('links') or []:
-        m = re.match(r'^/([A-Za-z0-9._]+)/$', href or '')
-        if m and m.group(1) not in reserved:
-            username = m.group(1)
+    lines = haystack.splitlines()
+    for i, line in enumerate(lines):
+        if '/direct/inbox/' in line:
+            end = i + 40
+            for j in range(i + 1, min(end, len(lines))):
+                if '/notifications/' in lines[j]:
+                    end = j
+                    break
+            for follow in lines[i:end]:
+                m = re.search(r'href=/([A-Za-z0-9._]+)/ role=link', follow)
+                if m and m.group(1) not in reserved:
+                    username = m.group(1)
+                    break
             break
-    results.append({'contextId': ctx, 'username': username, 'suspended': '/accounts/suspended/' in str(inner.get('url') or '')})
+    results.append({'contextId': ctx, 'username': username, 'suspended': '/accounts/suspended/' in haystack})
 print(json.dumps({'candidates': results}))
 PYEOF`;
 
