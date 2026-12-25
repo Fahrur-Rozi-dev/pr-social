@@ -1850,6 +1850,9 @@ export default function Home() {
                   <li>Login (atau buat akun baru) di Chrome yang terbuka, selesaikan captcha bila diminta.</li>
                   <li>Kembali ke tab ini, lalu tekan tombol di bawah.</li>
                 </ol>
+                <p className="mt-2 text-[11px] text-zinc-500">
+                  Di HP, desktop tampil portrait selebar layar — cubit dua jari untuk memperbesar kolom isian bila perlu.
+                </p>
                 {obDetected ? (
                   <div className="mt-4 rounded-xl border border-emerald-400/25 bg-emerald-400/10 px-3 py-3 text-sm text-emerald-200">
                     Terdeteksi <span className="font-semibold">@{obDetected.username}</span>

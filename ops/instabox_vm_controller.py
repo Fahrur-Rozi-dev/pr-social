@@ -624,14 +624,15 @@ def cleanup_expired_onboarding() -> None:
         con = sqlite3.connect(DB_PATH, timeout=10)
         try:
             rows = con.execute(
-                "SELECT id, vm_slug, user_data_dir FROM onboarding_sessions "
-                "WHERE status IN ('pending', 'active') AND expires_at <= datetime('now')"
+                "SELECT id, vm_slug, user_data_dir, status FROM onboarding_sessions "
+                "WHERE (status IN ('pending', 'active') AND expires_at <= datetime('now')) "
+                "OR status = 'cancelled'"
             ).fetchall()
         finally:
             con.close()
     except sqlite3.Error:
         return
-    for session_id, slug, user_data_dir in rows:
+    for session_id, slug, user_data_dir, session_status in rows:
         machine = machines.get(str(slug))
         if not machine:
             continue
@@ -682,6 +683,8 @@ def cleanup_expired_onboarding() -> None:
             if exec_status not in (200, 201, 202):
                 print(f"onboarding cleanup session #{session_id}: exec HTTP {exec_status}, will retry")
                 continue
+        if session_status == "cancelled":
+            continue  # dir removal above is idempotent; nothing to record
         try:
             con = sqlite3.connect(DB_PATH, timeout=10)
             try:

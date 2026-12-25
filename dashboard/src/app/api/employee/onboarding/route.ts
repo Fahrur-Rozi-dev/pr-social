@@ -125,12 +125,23 @@ p.write_text('\\n'.join(lines) + '\\n')
 PYEOF
 fi
 opencli daemon status 2>/dev/null | grep -q '"running":true' || opencli daemon restart >/dev/null 2>&1 || true
+# Portrait framebuffer for phone login; restored on cleanup.
+if command -v xrandr >/dev/null 2>&1; then
+  OUT=$(xrandr --query 2>/dev/null | awk '/ connected/{print $1; exit}')
+  if [ -n "$OUT" ]; then
+    CUR=$(xrandr --query 2>/dev/null | head -1 | awk '{for(i=1;i<=NF;i++) if($i=="current"){v=$(i+3); sub(/,/,"",v); print $(i+1)"x"v}}')
+    [ -n "$CUR" ] && echo "$OUT $CUR" > /data/prsocial/work/pre-onboard-display.txt
+    xrandr --newmode "720x1280_60_00" 72.50 720 760 832 944 1280 1376 1400 1426 -hsync -vsync >/dev/null 2>&1 || true
+    xrandr --addmode "$OUT" 720x1280_60_00 >/dev/null 2>&1 || true
+    xrandr --output "$OUT" --mode 720x1280_60_00 >/dev/null 2>&1 || xrandr --output "$OUT" --mode 720x1280 >/dev/null 2>&1 || true
+  fi
+fi
 if ! pgrep -f "user-data-dir=$UDD" >/dev/null 2>&1; then
   EXT=/data/prsocial/opencli-extension
   if [ -f "$EXT/manifest.json" ]; then
-    nohup chromium --user-data-dir="$UDD" --profile-directory=Default --no-sandbox --disable-dev-shm-usage --no-first-run --load-extension=$EXT --new-window 'https://www.instagram.com/accounts/login/?hl=en' > /data/prsocial/work/chrome-onboard.log 2>&1 &
+    nohup chromium --user-data-dir="$UDD" --profile-directory=Default --no-sandbox --disable-dev-shm-usage --no-first-run --start-maximized --force-device-scale-factor=1.25 --load-extension=$EXT --new-window 'https://www.instagram.com/accounts/login/?hl=en' > /data/prsocial/work/chrome-onboard.log 2>&1 &
   else
-    nohup chromium --user-data-dir="$UDD" --profile-directory=Default --no-sandbox --disable-dev-shm-usage --no-first-run --new-window 'https://www.instagram.com/accounts/login/?hl=en' > /data/prsocial/work/chrome-onboard.log 2>&1 &
+    nohup chromium --user-data-dir="$UDD" --profile-directory=Default --no-sandbox --disable-dev-shm-usage --no-first-run --start-maximized --force-device-scale-factor=1.25 --new-window 'https://www.instagram.com/accounts/login/?hl=en' > /data/prsocial/work/chrome-onboard.log 2>&1 &
   fi
   echo chrome-started
 else
@@ -213,7 +224,7 @@ async function publishPort(key: string, machine: MachineRow, sessionId: number) 
   const url = String(json.url || "").replace(/\/$/, "");
   const token = String(json.token || "");
   if (!url || !token) throw new Error(`publish port response missing url/token: ${JSON.stringify(json).slice(0, 300)}`);
-  return `${url}/vnc.html?_token=${token}`;
+  return `${url}/vnc.html?resize=scale&autoconnect=true&_token=${token}`;
 }
 
 async function unpublishPort(key: string, machineId: string) {
@@ -241,6 +252,8 @@ async function cleanupVnc(key: string, machineId: string, userDataDir?: string, 
     "    except OSError: pass",
   ].join("\n");
   const parts = [
+    "export DISPLAY=:1",
+    "if [ -f /data/prsocial/work/pre-onboard-display.txt ]; then set -- $(cat /data/prsocial/work/pre-onboard-display.txt); xrandr --output \"$1\" --mode \"$2\" >/dev/null 2>&1 || true; rm -f /data/prsocial/work/pre-onboard-display.txt; fi",
     "pkill -x x11vnc 2>/dev/null || true",
     "pkill -f '[w]ebsockify.*6100' 2>/dev/null || true",
   ];
