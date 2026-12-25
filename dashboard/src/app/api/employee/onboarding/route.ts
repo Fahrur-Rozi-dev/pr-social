@@ -346,21 +346,20 @@ export async function POST(req: NextRequest) {
     if (vmCount >= MAX_PER_VM) {
       return NextResponse.json({ error: `VM ${slug} penuh (${vmCount}/${MAX_PER_VM})` }, { status: 400 });
     }
-    db()
-      .prepare(
-        "UPDATE onboarding_sessions SET status = 'expired' WHERE status IN ('pending','active') AND expires_at <= datetime('now')"
-      )
-      .run();
+    // Expired sessions are cleaned up (profile dir + port + VNC) by the VM
+    // controller tick; here we only ignore them via the expiry checks below.
     const mine = db()
       .prepare(
-        "SELECT id FROM onboarding_sessions WHERE status IN ('pending','active') AND employee_id IS ? LIMIT 1"
+        "SELECT id FROM onboarding_sessions WHERE status IN ('pending','active') AND expires_at > datetime('now') AND employee_id IS ? LIMIT 1"
       )
       .get(user.role === "employee" ? user.id : null) as { id: number } | undefined;
     if (mine && user.role === "employee") {
       return NextResponse.json({ error: "kamu masih punya sesi onboarding aktif", sessionId: mine.id }, { status: 409 });
     }
     const vmBusy = db()
-      .prepare("SELECT id FROM onboarding_sessions WHERE status IN ('pending','active') AND vm_slug = ? LIMIT 1")
+      .prepare(
+        "SELECT id FROM onboarding_sessions WHERE status IN ('pending','active') AND expires_at > datetime('now') AND vm_slug = ? LIMIT 1"
+      )
       .get(slug) as { id: number } | undefined;
     if (vmBusy) {
       return NextResponse.json({ error: `VM ${slug} sedang dipakai sesi onboarding lain` }, { status: 409 });

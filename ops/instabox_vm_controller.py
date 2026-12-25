@@ -447,6 +447,86 @@ def has_active_onboarding(slug: str) -> bool:
         return False
 
 
+def cleanup_expired_onboarding() -> None:
+    """Delete profiles/ports/VNC for onboarding sessions past their expiry."""
+    if not os.path.exists(DB_PATH):
+        return
+    machines = {row["slug"]: row for row in machine_rows()}
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            rows = con.execute(
+                "SELECT id, vm_slug, user_data_dir FROM onboarding_sessions "
+                "WHERE status IN ('pending', 'active') AND expires_at <= datetime('now')"
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return
+    for session_id, slug, user_data_dir in rows:
+        machine = machines.get(str(slug))
+        if not machine:
+            continue
+        key = machine.get("api_key") or os.environ.get("INSTABOX_API_KEY", "")
+        if not key:
+            continue
+        status, body = api("GET", f"/v1/machines/{machine['machine_id']}", key)
+        if str(body.get("state") or "") != "running":
+            continue  # retry on a later tick once the VM is running again
+        api("DELETE", f"/v1/machines/{machine['machine_id']}/ports/6100", key)
+        if user_data_dir and "onboard-" in str(user_data_dir):
+            kill_body = (
+                "import os, signal, sys, time, shutil\n"
+                "target = sys.argv[1]\n"
+                "pids = []\n"
+                "for pid in os.listdir('/proc'):\n"
+                "    if not pid.isdigit():\n"
+                "        continue\n"
+                "    try:\n"
+                "        args = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\\0')\n"
+                "        if f'--user-data-dir={target}'.encode() in args:\n"
+                "            pids.append(pid)\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "for pid in pids:\n"
+                "    try: os.kill(int(pid), signal.SIGTERM)\n"
+                "    except OSError: pass\n"
+                "time.sleep(2)\n"
+                "for pid in pids:\n"
+                "    try: os.kill(int(pid), signal.SIGKILL)\n"
+                "    except OSError: pass\n"
+                "shutil.rmtree(target, ignore_errors=True)\n"
+            )
+            cmd = (
+                f"python3 - {shlex.quote(str(user_data_dir))} <<'PYEOF'\n"
+                f"{kill_body}"
+                "PYEOF\n"
+                "pkill -x x11vnc 2>/dev/null || true\n"
+                "pkill -f '[w]ebsockify.*6100' 2>/dev/null || true"
+            )
+            exec_status, _ = api(
+                "POST",
+                f"/v1/machines/{machine['machine_id']}/exec",
+                key,
+                {"cmd": cmd, "timeoutSeconds": 120},
+                timeout=150,
+            )
+            if exec_status not in (200, 201, 202):
+                print(f"onboarding cleanup session #{session_id}: exec HTTP {exec_status}, will retry")
+                continue
+        try:
+            con = sqlite3.connect(DB_PATH, timeout=10)
+            try:
+                con.execute("UPDATE onboarding_sessions SET status = 'expired' WHERE id = ?", (session_id,))
+                con.commit()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            pass
+        add_event(f"Onboarding session #{session_id} expired; profile cleaned on {slug}")
+        print(f"onboarding session #{session_id} expired and cleaned on {slug}")
+
+
 def auto_follow_jobs() -> None:
     """Create the unlimited follow job once an onboarded account's 1-day
     post-confirm rest has passed (and none was ever started for it)."""
@@ -498,6 +578,7 @@ def main(argv: list[str]) -> int:
     if "--selftest" in argv:
         return selftest()
     fallback_key = os.environ.get("INSTABOX_API_KEY", "")
+    cleanup_expired_onboarding()
     auto_follow_jobs()
     rows = machine_rows()
     if not rows:

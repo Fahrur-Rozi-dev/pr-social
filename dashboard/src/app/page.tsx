@@ -427,6 +427,7 @@ export default function Home() {
     expiresAt: string;
   } | null>(null);
   const [obDetected, setObDetected] = useState<{ username: string; contextId: string; suspended: boolean } | null>(null);
+  const [obCopied, setObCopied] = useState(false);
   const [loginError, setLoginError] = useState("");
   const [state, setState] = useState<State>(emptyState);
   const [notice, setNotice] = useState("");
@@ -835,6 +836,7 @@ export default function Home() {
 
   function openOnboarding() {
     setObDetected(null);
+    setObCopied(false);
     setObSession(null);
     setObVm(state.machines.find((m) => (m.slots_used ?? 0) < 20)?.slug || state.machines[0]?.slug || "");
     setNotice("");
@@ -851,11 +853,27 @@ export default function Home() {
       );
       setObSession({ id: res.sessionId, vm: obVm, novncUrl: res.novncUrl, vncPassword: res.vncPassword, expiresAt: res.expiresAt });
       setObDetected(null);
+      setObCopied(false);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "Gagal memulai sesi");
     } finally {
       setBusy(false);
     }
+  }
+
+  async function copyVncPassword() {
+    if (!obSession) return;
+    try {
+      await navigator.clipboard.writeText(obSession.vncPassword);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = obSession.vncPassword;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    setObCopied(true);
   }
 
   async function checkOnboarding() {
@@ -913,6 +931,7 @@ export default function Home() {
     setOnboardingOpen(false);
     setObSession(null);
     setObDetected(null);
+    setObCopied(false);
     await loadState();
   }
 
@@ -1772,19 +1791,35 @@ export default function Home() {
                     Sesi di VM <span className="text-zinc-100">{obSession.vm}</span> berakhir{" "}
                     <span className="font-mono text-zinc-200">{obSession.expiresAt}</span>.
                   </p>
-                  <p className="mt-1.5">
-                    Password desktop:{" "}
-                    <span className="font-mono select-all text-amber-200">{obSession.vncPassword}</span>
-                  </p>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <span>
+                      Password desktop:{" "}
+                      <span className="font-mono select-all text-amber-200">{obSession.vncPassword}</span>
+                    </span>
+                    <button type="button" onClick={() => void copyVncPassword()} className={ghostBtn}>
+                      {obCopied ? "Tersalin ✓" : "Copy password"}
+                    </button>
+                  </div>
                 </div>
-                <a
-                  href={obSession.novncUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className={`${primaryBtn} mt-4 w-full`}
-                >
-                  Buka desktop VM
-                </a>
+                {obCopied ? (
+                  <a
+                    href={obSession.novncUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={`${primaryBtn} mt-4 w-full`}
+                  >
+                    Buka desktop VM
+                  </a>
+                ) : (
+                  <>
+                    <button type="button" disabled className={`${primaryBtn} mt-4 w-full opacity-40`}>
+                      Buka desktop VM
+                    </button>
+                    <p className="mt-1.5 text-center text-[11px] text-zinc-500">
+                      Copy password dulu, lalu tombol ini aktif.
+                    </p>
+                  </>
+                )}
                 <ol className="mt-4 list-decimal space-y-1 pl-5 text-xs leading-5 text-zinc-400">
                   <li>Masukkan password desktop di atas saat diminta.</li>
                   <li>Login (atau buat akun baru) di Chrome yang terbuka, selesaikan captcha bila diminta.</li>
