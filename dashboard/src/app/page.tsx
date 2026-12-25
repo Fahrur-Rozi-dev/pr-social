@@ -1140,8 +1140,7 @@ export default function Home() {
               <p className="text-[11px] uppercase tracking-wider text-zinc-500">Bisa ditarik</p>
               <p className="font-mono text-2xl font-semibold text-emerald-300">{usd(state.payout.withdrawable)}</p>
               <p className="mt-0.5 font-mono text-[11px] text-zinc-500">
-                pending {usd(state.payout.pending)} · sudah dibayar {usd(state.payout.paid)} · gross settled ≥3 hari{" "}
-                {usd(state.payout.gross_settled_3d)}
+                pending {usd(state.payout.pending)} · sudah dibayar {usd(state.payout.paid)}
               </p>
             </div>
           </div>
@@ -1412,6 +1411,7 @@ export default function Home() {
         </div>
       </section>
 
+      {state.me?.role !== "employee" ? (
       <section className="mt-6 sm:mt-8">
         <SectionTitle hint="heartbeat 5s">Worker</SectionTitle>
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
@@ -1451,7 +1451,9 @@ export default function Home() {
           ) : null}
         </div>
       </section>
+      ) : null}
 
+      {state.me?.role !== "employee" ? (
       <section className="mt-6 sm:mt-8">
         <SectionTitle hint="instabox metrics · cache 30s">VM</SectionTitle>
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
@@ -1527,6 +1529,7 @@ export default function Home() {
           ) : null}
         </div>
       </section>
+      ) : null}
 
       {state.me?.role === "admin" ? (
         <>
