@@ -95,6 +95,8 @@ class App:
         ttk.Spinbox(settings, from_=1, to=12, width=4,
                     textvariable=self.session_hours_var).pack(side="left", padx=(8, 0))
         ttk.Label(settings, text="(PC lokal: maks 2 paralel)", foreground="gray").pack(side="left", padx=(8, 0))
+        ttk.Label(settings, text="· durasi sesi dihitung dari Start; Berhenti manual mengakhiri sesi saat itu juga",
+                  foreground="gray").pack(side="left", padx=(8, 0))
         self.shutdown_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(settings, text="Matikan PC setelah sesi selesai",
                         variable=self.shutdown_var).pack(side="left", padx=(16, 0))
