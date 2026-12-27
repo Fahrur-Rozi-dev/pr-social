@@ -19,11 +19,11 @@ from tkinter import messagebox, scrolledtext, ttk
 from local_runs.browser import connected_contexts, discover_profile_dirs, profile_list, run_opencli
 from local_runs.config import (
     CONFIG_PATH, EXTENSION_URL, GLOBAL_API_TOKEN, KNOWN_API_KEYS, LOG_DIR,
-    MAX_PARALLEL, SESSION_DEFAULT_HOURS, SESSION_END_GAP, standard_user_data,
+    MAX_PARALLEL, SESSION_DEFAULT_HOURS, SESSION_END_GAP,
 )
 from local_runs.prsocial import api_accounts, api_services
 from local_runs.scheduler import Scheduler
-from local_runs.storage import PendingStore, load_bindings, save_bindings
+from local_runs.storage import PendingStore, load_bindings, save_bindings, standard_user_data
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000002
