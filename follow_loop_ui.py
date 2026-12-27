@@ -633,7 +633,7 @@ class App:
         self._session_deadline_ts = time.time() + session_hours * 3600
         sched = Scheduler(
             lambda text: self.log_queue.put(text),
-            lambda s, label=None: self._sleep_poll(s, label=label),
+            self._sleep_poll,
             self._cancel.is_set,
             lambda: self._save_bindings(),
         )
@@ -705,6 +705,22 @@ class App:
             return
         self._append("PC akan dimatikan dalam 30 detik (tutup app ini untuk membatalkan).\n")
         self.root.after(30000, self._do_shutdown)
+
+    def _sleep_poll(self, seconds: float, label: str | None = None) -> bool:
+        """Interruptible sleep; returns False if cancelled. With a label, posts
+        countdown updates (remaining seconds) to the UI every 0.5s."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if self._cancel.is_set():
+                if label:
+                    self.log_queue.put(("countdown", 0, label))
+                return False
+            if label:
+                self.log_queue.put(("countdown", max(0.0, end - time.time()), label))
+            time.sleep(min(0.5, max(0.05, end - time.time())))
+        if label:
+            self.log_queue.put(("countdown", 0, label))
+        return not self._cancel.is_set()
 
     def _do_shutdown(self) -> None:
         if not self.shutdown_var.get():

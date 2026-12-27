@@ -153,7 +153,7 @@ def ensure_open(binds: list[dict], log, sleep_poll, is_cancelled, timeout_sec: i
         else:
             log(f"WARNING: direktori profile untuk {b['name']} kosong, "
                 "membuka profile default folder tersebut.\n")
-        args += ["--new-window", TASKS_URL]
+        args += ["--new-window", "https://www.instagram.com/?hl=en"]
         log(f"Membuka Chrome untuk {b['name']} ({b['context']})...\n")
         try:
             subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
