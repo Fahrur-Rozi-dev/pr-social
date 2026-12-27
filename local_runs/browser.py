@@ -136,6 +136,27 @@ def js_click_like(profile: str, session: str) -> bool:
     return bool(r.get("ok")) and "not-found" not in json.dumps(r)
 
 
+def _dir_for_context(user_data_dir: str, context: str) -> str:
+    """Resolve contextId -> Chrome profile dir from extension storage."""
+    needle = context.encode()
+    try:
+        entries = sorted(Path(user_data_dir).glob("Default*")) + sorted(Path(user_data_dir).glob("Profile*"))
+    except Exception:
+        return ""
+    for entry in entries:
+        base = entry / "Local Extension Settings" / "ildkmabpimmkaediidaifkhjpohdnifk"
+        if not base.is_dir():
+            continue
+        for root, _dirs, files in os.walk(base):
+            for name in files:
+                try:
+                    if needle in Path(root, name).read_bytes():
+                        return entry.name
+                except OSError:
+                    continue
+    return ""
+
+
 def ensure_open(binds: list[dict], log, sleep_poll, is_cancelled, timeout_sec: int = 60) -> bool:
     connected = connected_contexts()
     missing = [b for b in binds if b["context"] not in connected]
@@ -147,6 +168,11 @@ def ensure_open(binds: list[dict], log, sleep_poll, is_cancelled, timeout_sec: i
         log("chrome.exe tidak ditemukan, tidak bisa membuka Chrome otomatis.\n")
         return False
     for b in missing:
+        if isinstance(b, dict) and not b.get("profile_dir"):
+            resolved = _dir_for_context(b.get("user_data_dir") or "", str(b.get("context") or ""))
+            if resolved:
+                b["profile_dir"] = resolved
+                log(f"Profile {b['name']}: {resolved} (dari context {b['context']})\n")
         args = [exe, f"--user-data-dir={b['user_data_dir']}"]
         if b["profile_dir"]:
             args.append(f"--profile-directory={b['profile_dir']}")
