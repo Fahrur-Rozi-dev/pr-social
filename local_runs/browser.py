@@ -153,7 +153,12 @@ def ensure_open(binds: list[dict], log, sleep_poll, is_cancelled, timeout_sec: i
         else:
             log(f"WARNING: direktori profile untuk {b['name']} kosong, "
                 "membuka profile default folder tersebut.\n")
-        args += ["--new-window", "https://www.instagram.com/?hl=en"]
+        # The worker owns navigation via its OpenCLI session tab; don't open
+        # a second landing/login window here.
+        # No landing page: the worker navigates its own OpenCLI session tab
+        # straight to the order URL. Opening the login page here only ever
+        # spawned a second, useless window.
+        args += ["--new-window", "about:blank"]
         log(f"Membuka Chrome untuk {b['name']} ({b['context']})...\n")
         try:
             subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
