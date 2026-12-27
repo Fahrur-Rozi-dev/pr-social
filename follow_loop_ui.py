@@ -15,6 +15,7 @@ import ctypes
 import json
 import os
 import queue
+import random
 import re
 import shutil
 import subprocess
@@ -52,6 +53,16 @@ TASKS_URL = "https://pr.social/tasks"
 API_BASE = "https://api.pr.social/api/v1"
 EXTENSION_URL = ("https://chromewebstore.google.com/detail/opencli/"
                  "ildkmabpimmkaediidaifkhjpohdnifk")
+
+# Scheduling rules — kept in sync with the web dashboard / worker.
+ACTION_DELAY_MIN = 20.0        # random delay before each click, seconds
+ACTION_DELAY_MAX = 45.0
+COOLDOWN_SWITCH = 420          # waits longer than this park the task (7 min)
+EMPTY_RETRY = 7200             # `empty` always backs off 2h
+MAX_PARALLEL = 20              # max accounts running at once on this PC
+NEW_GUARD_FOLLOW_LIMIT = 5     # new-account: follows before the long rest
+NEW_GUARD_REST = 12 * 3600     # 12h follow rest after the guard limit
+SUSPENDED_REASONS = {"ig_gone", "account_suspended", "account_not_found"}
 # Empirically verified from extension storage: contextId -> Chrome profile dir.
 KNOWN_PROFILE_DIRS = {"d986q28w": "Profile 12", "vpat2627": "Profile 18"}
 # API keys shown in the API-key dropdown (labels masked; tokens stay local —
@@ -350,20 +361,40 @@ class App:
                             "ig_username": str(b.get("ig_username") or ""),
                             "user_data_dir": str(b.get("user_data_dir") or standard_user_data()),
                             "profile_dir": str(b.get("profile_dir") or ""),
+                            "new_guard_follows": int(b.get("new_guard_follows") or 0),
+                            "new_guard_done": int(b.get("new_guard_done", 1) or 1),
+                            "follow_cooldown_until": str(b.get("follow_cooldown_until") or ""),
+                            "like_cooldown_until": str(b.get("like_cooldown_until") or ""),
+                            "suspended": int(b.get("suspended") or 0),
                         })
             except Exception:
                 bindings = []
         if not bindings and not file_existed:
             bindings = [{"name": "myyyu", "context": "d986q28w", "api_token": "",
                          "ig_username": "fluxxy_234",
-                         "user_data_dir": standard_user_data(), "profile_dir": "Profile 12"}]
+                         "user_data_dir": standard_user_data(), "profile_dir": "Profile 12",
+                         "new_guard_follows": 0, "new_guard_done": 1,
+                         "follow_cooldown_until": "", "like_cooldown_until": "", "suspended": 0}]
         changed = False
         for b in bindings:
             known = KNOWN_PROFILE_DIRS.get(b["context"])
             if known and b["profile_dir"] != known:
                 b["profile_dir"] = known
                 changed = True
-        if changed or not CONFIG_PATH.is_file():
+        changed2 = False
+        for b in bindings:
+            if isinstance(b, dict) and (
+                "new_guard_done" not in b or "suspended" not in b
+                or "follow_cooldown_until" not in b or "like_cooldown_until" not in b
+                or "new_guard_follows" not in b
+            ):
+                b.setdefault("new_guard_follows", 0)
+                b.setdefault("new_guard_done", 1)
+                b.setdefault("follow_cooldown_until", "")
+                b.setdefault("like_cooldown_until", "")
+                b.setdefault("suspended", 0)
+                changed2 = True
+        if changed or changed2 or not CONFIG_PATH.is_file():
             CONFIG_PATH.write_text(json.dumps(bindings, indent=2), encoding="utf-8")
         return bindings
 
@@ -732,16 +763,49 @@ class App:
         self.log_queue.put(text)
 
     def _wait_service_delay(self, ig: str) -> bool:
-        last = self._last_action.get(ig)
-        if not last:
-            return True
-        rem = 15 - (time.time() - last)
-        if rem > 0:
-            self._log(f"  .. service delay {int(rem + 0.999)}s (15s antar-aksi @{ig})\n")
-            return self._sleep_poll(rem, label=f"Menunggu delay antar-aksi @{ig}")
-        return True
+        # Human-like random delay before EVERY click (same rule as the web worker).
+        delay = random.uniform(ACTION_DELAY_MIN, ACTION_DELAY_MAX)
+        self._log(f"  .. random delay {delay:.1f}s sebelum aksi @{ig}\n")
+        return self._sleep_poll(delay, label=f"Menunggu delay antar-aksi @{ig}")
 
-    def _pull_single(self, token: str, service_id, ig: str, max_attempts: int = 3) -> dict | None:
+    def _cooldown_until(self, binding: dict, action: str) -> float:
+        key = "follow_cooldown_until" if str(action).lower() == "follow" else "like_cooldown_until"
+        raw = str(binding.get(key) or "")
+        if not raw:
+            return 0.0
+        try:
+            from datetime import datetime, timezone
+            text = raw.replace("Z", "+00:00")
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
+        except Exception:
+            return 0.0
+
+    def _set_cooldown(self, binding: dict, action: str, seconds: int) -> None:
+        key = "follow_cooldown_until" if str(action).lower() == "follow" else "like_cooldown_until"
+        from datetime import datetime, timezone
+        until = datetime.now(timezone.utc).timestamp() + max(0, int(seconds))
+        binding[key] = datetime.fromtimestamp(until, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        self._save_bindings()
+
+    def _clear_cooldown(self, binding: dict, action: str) -> None:
+        key = "follow_cooldown_until" if str(action).lower() == "follow" else "like_cooldown_until"
+        binding[key] = ""
+        self._save_bindings()
+
+    def _is_cooling(self, binding: dict, action: str) -> bool:
+        return self._cooldown_until(binding, action) > time.time()
+
+    def _mark_suspended(self, binding: dict, reason: str) -> None:
+        binding["suspended"] = 1
+        self._save_bindings()
+        ig = binding.get("ig_username") or binding.get("name", "?")
+        self._log(f"[{binding.get('name')}] AKUN SUSPENDED @{ig} ({reason}) — thread berhenti\n")
+
+    def _pull_single(self, token: str, service_id, ig: str, max_attempts: int = 3,
+                     action: str = "follow", binding: dict | None = None) -> dict | None:
         # Single mode (/getOrder) targets ONE account explicitly, so an order
         # can never be assigned to a different IG account under the same key.
         unlimited = getattr(self, "_unlimited", False)
@@ -768,8 +832,18 @@ class App:
             err = r.get("error", "unknown") if isinstance(r, dict) else "unknown"
             if err in ("empty", "flood", "account_limit", "account_paused"):
                 wait = int(r.get("retry_after", 60) or 60)
+                if err == "empty":
+                    # Same rule as the web worker: empty always backs off 2h so
+                    # this action can park (and the laptop can idle) instead of
+                    # polling every minute.
+                    wait = max(wait, EMPTY_RETRY)
                 suffix = f"dicoba {attempt}, unlimited" if unlimited else f"dicoba {attempt}/{max_attempts}"
                 self._log(f"  getOrder @{ig}: {err}, tunggu {wait}s ({suffix})\n")
+                if binding is not None:
+                    self._set_cooldown(binding, action, wait)
+                if wait > COOLDOWN_SWITCH:
+                    self._log(f"  {err} {wait}s > {COOLDOWN_SWITCH}s; parkir task {action}, pindah tugas lain\n")
+                    return None
                 if not self._sleep_poll(wait, label=f"Menunggu getOrder @{ig} jalan lagi"):
                     return None
                 if not unlimited and attempt >= max_attempts:
@@ -808,6 +882,10 @@ class App:
         blank_retries = 0
         while time.time() < deadline and not self._cancel.is_set():
             snap = self._snapshot(ctx, session)
+            if "/accounts/suspended/" in snap or "We suspended your account" in snap:
+                self._log("  ACCOUNT SUSPENDED by Instagram (redirected to /accounts/suspended/)\n")
+                self._mark_suspended(binding, "browser redirect")
+                return False
             if snap.startswith("url: about:blank"):
                 # Automation container reset blanked the tab: navigate it again.
                 blank_retries += 1
@@ -865,26 +943,39 @@ class App:
         return False
 
     def _run_account_once(self, binding: dict, service: dict, selected: list[dict]) -> str:
-        """One pull -> act -> check attempt. Returns 'done' | 'retry' | 'skip'."""
+        """One pull -> act -> check attempt for one action. Returns
+        'done' | 'retry' | 'park' | 'skip' ('park' = long cooldown, switch task)."""
         name = binding["name"]
+        action = str(service.get("action") or "follow").lower()
         token = binding.get("api_token", "")
         if not token:
             self._log(f"[{name}] API key kosong, lewati (isi di Edit)\n")
             return "skip"
-        accts = [a for a in api_accounts(token) if a.get("status") == "active"]
+        if int(binding.get("suspended") or 0):
+            return "skip"
+        accts = api_accounts(token) if isinstance(binding.get("_accts"), list) else [
+            a for a in api_accounts(token) if a.get("status") == "active"
+        ]
         if not accts:
             self._log(f"[{name}] tidak ada akun aktif ter-link di API, lewati\n")
+            return "skip"
+        mine = next((a for a in accts if a.get("username") == (binding.get("ig_username") or "")), None)
+        if binding.get("ig_username") and mine and mine.get("check_reason") in SUSPENDED_REASONS:
+            self._mark_suspended(binding, f"pr.social {mine.get('check_reason')}")
             return "skip"
         ig = binding.get("ig_username") or accts[0].get("username", "")
         if not ig:
             self._log(f"[{name}] username IG tidak diketahui, lewati\n")
             return "skip"
-        self._log(f"[{name}] tarik order untuk @{ig}...\n")
+        if self._is_cooling(binding, action):
+            return "park"
+        self._log(f"[{name}] tarik order {action} untuk @{ig}...\n")
         order = self._pull_single(token, service.get("service_id"), ig,
-                                  max_attempts=5 if getattr(self, "_unlimited", False) else 3)
+                                  max_attempts=5 if getattr(self, "_unlimited", False) else 3,
+                                  action=action, binding=binding)
         if order is None:
-            self._log(f"[{name}] tidak dapat order sekarang\n")
-            return "retry"
+            self._log(f"[{name}] tidak dapat order {action} sekarang\n")
+            return "park" if self._is_cooling(binding, action) else "retry"
         order_ig = order.get("account") or ig
         requested_ig = order.get("requested_account") or ig
         exec_binding = next((b for b in selected if b.get("ig_username") == requested_ig), None)
@@ -897,36 +988,80 @@ class App:
                   f"{order.get('url')}) reward ${order.get('reward')}\n")
         self._pending_add(exec_binding, order, order_ig)
         if not self._perform_action(exec_binding, order, service):
-            # Release the assignment right away (instead of leaving it held for
-            # the 600s TTL) so the account can pull a fresh order next cycle.
             self._log(f"[{name}] eksekusi gagal, release assignment via /ignore...\n")
             ign = api_call(token, "GET", "/ignore",
                            {"order_id": order.get("order_id"), "account_identity": order_ig})
             self._log(f"  ignore: {json.dumps(ign, separators=(',', ':'))[:200]}\n")
             self._pending_remove(order.get("order_id"))
+            if int(binding.get("suspended") or 0):
+                return "skip"
             return "retry"
         r = api_call(token, "GET", "/check",
                      {"order_id": order.get("order_id"), "account_identity": order_ig})
         self._log(f"  check: {json.dumps(r, separators=(',', ':'))[:300]}\n")
         if r.get("ok") or r.get("status") == "on_check" or r.get("reward") is not None:
             self._pending_remove(order.get("order_id"))
+            self._clear_cooldown(binding, action)
+            if action == "follow":
+                self._after_follow_done(binding)
             return "done"
         err = r.get("error", "") if isinstance(r, dict) else ""
+        if err in ("flood", "empty", "account_limit", "account_paused"):
+            self._set_cooldown(binding, action, int(r.get("retry_after", 60) or 60))
         return "retry" if err in ("flood", "empty", "account_limit", "account_paused", "order_not_taken") else "skip"
 
+    def _after_follow_done(self, binding: dict) -> None:
+        """New-account guard (once): after 5 follows on unlimited, rest 12h."""
+        if int(binding.get("new_guard_done", 1) or 0):
+            return
+        binding["new_guard_follows"] = int(binding.get("new_guard_follows") or 0) + 1
+        follows = binding["new_guard_follows"]
+        if follows >= NEW_GUARD_FOLLOW_LIMIT:
+            binding["new_guard_done"] = 1
+            self._set_cooldown(binding, "follow", NEW_GUARD_REST)
+            self._log(f"[{binding['name']}] guard akun baru: {follows} follow tercapai, jeda 12 jam\n")
+        self._save_bindings()
+
     def _account_thread(self, binding: dict, count: int, service: dict, selected: list[dict]) -> None:
-        # One thread per account: accounts run truly in parallel (each in its
-        # own Chrome profile), instead of round-robin one-at-a-time cycles.
+        # One thread per account, but follow and like run through the same
+        # scheduler as the web worker: follow first, park on long cooldowns,
+        # switch to like while follow is cooling (and vice versa).
         unlimited = getattr(self, "_unlimited", False)
+        services = getattr(self, "_services_by_action", None) or {str(service.get("action") or "follow").lower(): service}
         attempts = 0
         done = 0
         try:
             self._log(f"[{binding['name']}] thread mulai "
                       f"({'unlimited' if unlimited else str(count) + ' task'})\n")
             while not self._cancel.is_set():
+                if int(binding.get("suspended") or 0):
+                    self._log(f"[{binding['name']}] berhenti: akun suspended\n")
+                    break
                 if not unlimited and attempts >= count:
                     break
-                result = self._run_account_once(binding, service, selected)
+                # Follow wins when ready; a cooling action is skipped.
+                current = None
+                current_action = ""
+                for wanted in ("follow", "like"):
+                    svc = services.get(wanted)
+                    if svc is None:
+                        continue
+                    if self._is_cooling(binding, wanted):
+                        continue
+                    current, current_action = svc, wanted
+                    break
+                if current is None:
+                    if unlimited:
+                        if not self._sleep_poll(5):
+                            break
+                        continue
+                    break
+                if not unlimited:
+                    # Limited mode still targets only the chosen service.
+                    chosen = str(service.get("action") or "").lower()
+                    if current_action != chosen:
+                        break
+                result = self._run_account_once(binding, current, selected)
                 attempts += 1
                 if result == "done":
                     done += 1
@@ -942,9 +1077,12 @@ class App:
 
     def _runner_thread(self, selected: list[dict], count: int, service: dict) -> None:
         try:
+            runnable = ([b for b in selected if not int(b.get("suspended") or 0)])[:MAX_PARALLEL]
+            if len(runnable) < len(selected):
+                self._log(f"Paralel dibatasi {MAX_PARALLEL}: {len(selected) - len(runnable)} akun tertunda\n")
             threads = [threading.Thread(target=self._account_thread,
-                                         args=(b, count, service, selected), daemon=True)
-                       for b in selected]
+                                        args=(b, count, service, runnable), daemon=True)
+                       for b in runnable]
             for t in threads:
                 t.start()
             for t in threads:
@@ -1114,6 +1252,17 @@ class App:
         self.stop_btn.configure(state="normal")
         self.daemon_toggle.configure(state="disabled")
         self._unlimited = bool(self.unlimited_var.get()) if hasattr(self, "unlimited_var") else False
+        # Unlimited mode alternates follow/like via cooldowns; limited mode
+        # stays on the single chosen service.
+        by_action: dict[str, dict] = {}
+        if self._unlimited:
+            for svc in self._service_map.values():
+                act = str(svc.get("action") or "").lower()
+                if act in ("follow", "like") and act not in by_action:
+                    by_action[act] = svc
+        if service is not None:
+            by_action.setdefault(str(service.get("action") or "follow").lower(), service)
+        self._services_by_action = by_action
         self.status_var.set("Running (unlimited)..." if self._unlimited
                             else f"Running ({count} task/akun)...")
         self._append(f"$ API runner: {len(selected)} akun, "
