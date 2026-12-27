@@ -76,6 +76,31 @@ KNOWN_API_KEYS = [
 ]
 
 
+def _global_api_token() -> str:
+    """Fallback token: the dashboard's global PRSOCIAL_API_TOKEN (local env)."""
+    candidates = [
+        Path(__file__).resolve().parent / "dashboard" / ".env.local",
+        Path(__file__).resolve().parent / ".env",
+        Path(__file__).resolve().parent.parent / ".env.local",
+    ]
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("PRSOCIAL_API_TOKEN="):
+                    value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if value:
+                        return value
+        except Exception:
+            continue
+    return os.getenv("PRSOCIAL_API_TOKEN", "").strip()
+
+
+GLOBAL_API_TOKEN = _global_api_token()
+
+
 # Suppress console windows from .cmd shims (opencli.cmd otherwise flashes a
 # cmd window on every subprocess call, e.g. each snapshot poll).
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -969,7 +994,7 @@ class App:
         'done' | 'retry' | 'park' | 'skip' ('park' = long cooldown, switch task)."""
         name = binding["name"]
         action = str(service.get("action") or "follow").lower()
-        token = binding.get("api_token", "")
+        token = binding.get("api_token") or GLOBAL_API_TOKEN
         if not token:
             self._log(f"[{name}] API key kosong, lewati (isi di Edit)\n")
             return "skip"
