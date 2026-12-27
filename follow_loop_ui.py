@@ -596,19 +596,22 @@ class App:
             return
         service = self._service_map.get(self.service_var.get())
         if selected and service is None:
-            self._refresh_services()
-            service = self._service_map.get(self.service_var.get())
-        if selected and service is None:
-            self.status_var.set("Layanan belum termuat — klik Muat Ulang Status dulu")
-            return
+            # Never block the UI thread on network/process calls here: fall
+            # back to the well-known follow/like service ids (1/2).
+            fallback = {"follow": 1, "like": 2}
+            chosen = str(self.service_var.get() or "").lower()
+            if "like" in chosen:
+                service = {"action": "like", "service_id": 2, "name": "Like on Instagram"}
+            else:
+                service = {"action": "follow", "service_id": fallback["follow"],
+                           "name": "Follow on Instagram"}
         contexts = [b["context"] for b in selected]
         if len(set(contexts)) != len(contexts):
             self.status_var.set("Chrome profile yang sama dipakai 2 akun")
             self._append("Profile Chrome yang sama tidak bisa dipakai 2 akun sekaligus "
                          "untuk paralel. Bind tiap akun ke Chrome profile yang berbeda.\n")
             return
-        if self.keepalive_var.get():
-            self._set_keepalive(True)
+        self.root.after(200, lambda: self._set_keepalive(True) if self.keepalive_var.get() else None)
         self._cancel.clear()
         self._running = True
         self.start_btn.configure(state="disabled")
