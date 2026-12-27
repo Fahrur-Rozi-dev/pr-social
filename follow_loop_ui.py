@@ -218,8 +218,14 @@ def api_call(token: str, method: str, path: str, params: dict | None = None,
 
 
 def api_accounts(token: str) -> list[dict]:
-    r = api_call(token, "GET", "/accounts", {"page": 1, "limit": 25})
+    r = api_call(token, "GET", "/accounts", {"page": 1, "limit": 100})
     return r.get("accounts", []) if isinstance(r, dict) else []
+
+
+def api_link_account(token: str, ig_username: str) -> dict:
+    """Link a not-yet-linked IG account to this key (POST /accounts/add)."""
+    return api_call(token, "POST", "/accounts/add",
+                    body={"platform": "instagram", "usernames": [ig_username]})
 
 
 def api_services(token: str) -> list[dict]:
@@ -1001,17 +1007,29 @@ class App:
             return "skip"
         if int(binding.get("suspended") or 0):
             return "skip"
-        accts = api_accounts(token) if isinstance(binding.get("_accts"), list) else [
+        accts = [
             a for a in api_accounts(token) if a.get("status") == "active"
         ]
-        if not accts:
-            self._log(f"[{name}] tidak ada akun aktif ter-link di API, lewati\n")
-            return "skip"
-        mine = next((a for a in accts if a.get("username") == (binding.get("ig_username") or "")), None)
-        if binding.get("ig_username") and mine and mine.get("check_reason") in SUSPENDED_REASONS:
+        ig = binding.get("ig_username") or ""
+        mine = next((a for a in accts if a.get("username") == ig), None) if ig else None
+        if ig and mine and mine.get("check_reason") in SUSPENDED_REASONS:
             self._mark_suspended(binding, f"pr.social {mine.get('check_reason')}")
             return "skip"
-        ig = binding.get("ig_username") or accts[0].get("username", "")
+        if ig and mine is None:
+            # Not linked yet: register it now instead of failing every pull.
+            self._log(f"[{name}] @{ig} belum ter-link, mendaftarkan...\n")
+            linked = api_link_account(token, ig)
+            if linked.get("taken"):
+                self._log(f"[{name}] @{ig} sudah aktif di operator lain, lewati\n")
+                return "skip"
+            if not linked.get("ok"):
+                self._log(f"[{name}] daftar @{ig} gagal: {json.dumps(linked, separators=(',', ':'))[:200]}\n")
+                return "skip"
+            self._log(f"[{name}] @{ig} ter-link (added={linked.get('added')})\n")
+            accts = [a for a in api_accounts(token) if a.get("status") == "active"]
+            mine = next((a for a in accts if a.get("username") == ig), None)
+        if not ig:
+            ig = accts[0].get("username", "") if accts else ""
         if not ig:
             self._log(f"[{name}] username IG tidak diketahui, lewati\n")
             return "skip"
@@ -1089,16 +1107,16 @@ class App:
         # switch to like while follow is cooling (and vice versa).
         unlimited = getattr(self, "_unlimited", False)
         services = getattr(self, "_services_by_action", None) or {str(service.get("action") or "follow").lower(): service}
-        attempts = 0
+        failures = 0
         done = 0
         try:
             self._log(f"[{binding['name']}] thread mulai "
-                      f"({'unlimited' if unlimited else str(count) + ' task'})\n")
+                      f"({'unlimited' if unlimited else str(count) + ' task sukses'})\n")
             while not self._cancel.is_set():
                 if int(binding.get("suspended") or 0):
                     self._log(f"[{binding['name']}] berhenti: akun suspended\n")
                     break
-                if not unlimited and attempts >= count:
+                if not unlimited and done >= count:
                     break
                 # Follow wins when ready; a cooling action is skipped.
                 current = None
@@ -1126,15 +1144,30 @@ class App:
                     if current_action != chosen:
                         break
                 result = self._run_account_once(binding, current, selected)
-                attempts += 1
                 if result == "done":
                     done += 1
+                    failures = 0
                     if not unlimited:
                         self._log(f"[{binding['name']}] selesai {done}/{count}\n")
+                        if done >= count:
+                            break
                 elif result == "skip":
                     self._log(f"[{binding['name']}] dilewati (token/akun bermasalah)\n")
                     break
-                if unlimited and not self._sleep_poll(1):
+                elif result == "park":
+                    if not self._sleep_poll(5):
+                        break
+                else:
+                    # Limited mode counts SUCCESSES, not attempts: an ignored
+                    # execution does not consume the task quota.
+                    failures += 1
+                    if failures >= 20:
+                        self._log(f"[{binding['name']}] berhenti setelah 20 kegagalan berturut-turut "
+                                  f"(sukses {done}/{count} belum tercapai)\n")
+                        break
+                    if not self._sleep_poll(1):
+                        break
+                if unlimited and result != "park" and not self._sleep_poll(1):
                     break
         except Exception as exc:
             self._log(f"[{binding['name']}] thread error: {exc}\n")
