@@ -10,6 +10,7 @@ import ctypes
 import json
 import queue
 import re
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -94,6 +95,9 @@ class App:
         ttk.Spinbox(settings, from_=1, to=12, width=4,
                     textvariable=self.session_hours_var).pack(side="left", padx=(8, 0))
         ttk.Label(settings, text="(PC lokal: maks 2 paralel)", foreground="gray").pack(side="left", padx=(8, 0))
+        self.shutdown_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(settings, text="Matikan PC setelah sesi selesai",
+                        variable=self.shutdown_var).pack(side="left", padx=(16, 0))
 
         self._bindings_label = ttk.LabelFrame(main, text="Pilih akun yang mau dijalankan (centang)")
         acc_frame = self._bindings_label
@@ -677,6 +681,21 @@ class App:
         self._cancel.set()
         self.status_var.set("Stopping...")
 
+    def _schedule_shutdown(self) -> None:
+        if not self.shutdown_var.get():
+            return
+        self._append("PC akan dimatikan dalam 30 detik (tutup app ini untuk membatalkan).\n")
+        self.root.after(30000, self._do_shutdown)
+
+    def _do_shutdown(self) -> None:
+        if not self.shutdown_var.get():
+            return
+        self._append("Mematikan PC sekarang...\n")
+        try:
+            subprocess.run(["shutdown", "/s", "/t", "5"], timeout=15)
+        except Exception as exc:
+            self._append(f"Gagal shutdown: {exc}\n")
+
     def _finish(self) -> None:
         self._running = False
         self.start_btn.configure(state="normal")
@@ -688,6 +707,7 @@ class App:
         self._append(f"[status: {self.status_var.get()}]\n")
         self._set_keepalive(False)
         self._refresh_statuses()
+        self._schedule_shutdown()
 
     def on_close(self) -> None:
         self._cancel.set()
