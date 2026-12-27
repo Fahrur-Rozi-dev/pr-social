@@ -663,8 +663,12 @@ class App:
                      f"{'unlimited' if self._unlimited else str(count) + ' task/akun'}, "
                      f"layanan {service.get('name') if service else '-'}, "
                      f"sesi {session_hours} jam (berakhir {time.strftime('%H:%M:%S', time.localtime(self._session_deadline_ts))})\n")
-        threading.Thread(target=self._runner_thread, args=(selected, count, service),
-                         daemon=True).start()
+        threading.Thread(
+            target=lambda: sched.runner_thread(
+                selected, count, service, lambda: self.log_queue.put(None)
+            ),
+            daemon=True,
+        ).start()
         self.root.after(100, self._poll_queue)
         self.root.after(1000, self._session_watchdog)
 
