@@ -60,6 +60,8 @@ ACTION_DELAY_MAX = 45.0
 COOLDOWN_SWITCH = 420          # waits longer than this park the task (7 min)
 EMPTY_RETRY = 7200             # `empty` always backs off 2h
 MAX_PARALLEL = 2               # local PC is weak: max 2 accounts at once
+SESSION_END_GAP = 90           # stop pulling new orders this long before session end
+SESSION_DEFAULT_HOURS = 5      # local PC is only on ~4-5h/day
 NEW_GUARD_FOLLOW_LIMIT = 5     # new-account: follows before the long rest
 NEW_GUARD_REST = 12 * 3600     # 12h follow rest after the guard limit
 SUSPENDED_REASONS = {"ig_gone", "account_suspended", "account_not_found"}
@@ -252,6 +254,10 @@ class App:
         self.unlimited_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(settings, text="Jalan terus (unlimited)",
                         variable=self.unlimited_var).pack(side="left", padx=(16, 0))
+        ttk.Label(settings, text="Durasi sesi (jam):").pack(side="left", padx=(16, 0))
+        self.session_hours_var = tk.StringVar(value=str(SESSION_DEFAULT_HOURS))
+        ttk.Spinbox(settings, from_=1, to=12, width=4,
+                    textvariable=self.session_hours_var).pack(side="left", padx=(8, 0))
 
         acc_frame = ttk.LabelFrame(main, text="Pilih akun yang mau dijalankan (centang)")
         acc_frame.pack(fill="x", pady=(14, 0))
@@ -798,6 +804,20 @@ class App:
     def _is_cooling(self, binding: dict, action: str) -> bool:
         return self._cooldown_until(binding, action) > time.time()
 
+    def _session_deadline(self) -> float:
+        deadline = float(getattr(self, "_session_deadline_ts", 0) or 0)
+        return deadline if deadline > 0 else float("inf")
+
+    def _session_ended(self) -> bool:
+        # Soft stop: in-flight work keeps going; only NEW pulls are gated.
+        return time.time() >= self._session_deadline() - SESSION_END_GAP
+
+    def _cap_cooldown_to_session(self, seconds: int) -> int:
+        # Local (non-24h) semantics: a cooldown never needs to outlive this
+        # session, so cap it at the session remainder (min. the switch gap).
+        left = int(self._session_deadline() - time.time())
+        return max(COOLDOWN_SWITCH + 1, min(int(seconds), max(left, 0)))
+
     def _mark_suspended(self, binding: dict, reason: str) -> None:
         binding["suspended"] = 1
         self._save_bindings()
@@ -840,6 +860,8 @@ class App:
                 suffix = f"dicoba {attempt}, unlimited" if unlimited else f"dicoba {attempt}/{max_attempts}"
                 self._log(f"  getOrder @{ig}: {err}, tunggu {wait}s ({suffix})\n")
                 if binding is not None:
+                    if getattr(self, "_session_mode", False):
+                        wait = self._cap_cooldown_to_session(wait)
                     self._set_cooldown(binding, action, wait)
                 if wait > COOLDOWN_SWITCH:
                     self._log(f"  {err} {wait}s > {COOLDOWN_SWITCH}s; parkir task {action}, pindah tugas lain\n")
@@ -969,6 +991,8 @@ class App:
             return "skip"
         if self._is_cooling(binding, action):
             return "park"
+        if getattr(self, "_session_mode", False) and self._session_ended():
+            return "park"
         self._log(f"[{name}] tarik order {action} untuk @{ig}...\n")
         order = self._pull_single(token, service.get("service_id"), ig,
                                   max_attempts=5 if getattr(self, "_unlimited", False) else 3,
@@ -987,6 +1011,14 @@ class App:
         self._log(f"  order {order.get('order_id')} ({order.get('action') or service.get('action')} "
                   f"{order.get('url')}) reward ${order.get('reward')}\n")
         self._pending_add(exec_binding, order, order_ig)
+        if (getattr(self, "_session_mode", False) and self._session_ended()
+                and not self._cancel.is_set()):
+            # Session is ending before this order was acted on: release it.
+            self._log(f"[{name}] sesi berakhir sebelum eksekusi, release order (belum dikerjakan)\n")
+            api_call(token, "GET", "/ignore",
+                     {"order_id": order.get("order_id"), "account_identity": order_ig})
+            self._pending_remove(order.get("order_id"))
+            return "park"
         if not self._perform_action(exec_binding, order, service):
             self._log(f"[{name}] eksekusi gagal, release assignment via /ignore...\n")
             ign = api_call(token, "GET", "/ignore",
@@ -1007,7 +1039,10 @@ class App:
             return "done"
         err = r.get("error", "") if isinstance(r, dict) else ""
         if err in ("flood", "empty", "account_limit", "account_paused"):
-            self._set_cooldown(binding, action, int(r.get("retry_after", 60) or 60))
+            wait = int(r.get("retry_after", 60) or 60)
+            if getattr(self, "_session_mode", False):
+                wait = self._cap_cooldown_to_session(wait)
+            self._set_cooldown(binding, action, wait)
         return "retry" if err in ("flood", "empty", "account_limit", "account_paused", "order_not_taken") else "skip"
 
     def _after_follow_done(self, binding: dict) -> None:
@@ -1049,6 +1084,9 @@ class App:
                     if self._is_cooling(binding, wanted):
                         continue
                     current, current_action = svc, wanted
+                    break
+                if getattr(self, "_session_mode", False) and self._session_ended():
+                    self._log(f"[{binding['name']}] sesi berakhir, berhenti menarik order baru\n")
                     break
                 if current is None:
                     if unlimited:
@@ -1227,6 +1265,10 @@ class App:
         except ValueError:
             self.status_var.set("Jumlah task harus angka")
             return
+        try:
+            session_hours = max(1, int(self.session_hours_var.get()))
+        except (ValueError, AttributeError):
+            session_hours = SESSION_DEFAULT_HOURS
         selected = self._selected_bindings()
         if self.bindings and not selected:
             self.status_var.set("Centang minimal satu akun dulu")
@@ -1263,14 +1305,33 @@ class App:
         if service is not None:
             by_action.setdefault(str(service.get("action") or "follow").lower(), service)
         self._services_by_action = by_action
+        # Local session mode: this PC is only on a few hours, so the run is
+        # bounded by a session deadline instead of the web's park-forever rules.
+        self._session_mode = True
+        self._session_deadline_ts = time.time() + session_hours * 3600
         self.status_var.set("Running (unlimited)..." if self._unlimited
                             else f"Running ({count} task/akun)...")
         self._append(f"$ API runner: {len(selected)} akun, "
                      f"{'unlimited' if self._unlimited else str(count) + ' task/akun'}, "
-                     f"layanan {service.get('name') if service else '-'}\n")
+                     f"layanan {service.get('name') if service else '-'}, "
+                     f"sesi {session_hours} jam (berakhir {time.strftime('%H:%M:%S', time.localtime(self._session_deadline_ts))})\n")
         threading.Thread(target=self._runner_thread, args=(selected, count, service),
                          daemon=True).start()
         self.root.after(100, self._poll_queue)
+        self.root.after(1000, self._session_watchdog)
+
+    def _session_watchdog(self) -> None:
+        if not self._running:
+            return
+        if getattr(self, "_session_mode", False):
+            left = int(self._session_deadline() - time.time())
+            if left > 0:
+                self.countdown_var.set(f"⏳ sesi berakhir dalam {left // 3600}j {(left % 3600) // 60}m {left % 60}s")
+                self.root.after(1000, self._session_watchdog)
+                return
+            self._append("Sesi lokal berakhir — menyelesaikan yang sedang jalan, tidak menarik order baru.\n")
+            self._session_deadline_ts = float("inf")
+        self.root.after(1000, self._session_watchdog)
 
     def stop_run(self) -> None:
         if not self._running:
