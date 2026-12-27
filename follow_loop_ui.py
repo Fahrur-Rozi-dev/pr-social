@@ -470,7 +470,7 @@ class App:
         self._refresh_statuses()
 
     def _refresh_services(self) -> None:
-        token = next((b["api_token"] for b in self.bindings if b.get("api_token")), "")
+        token = next((b["api_token"] for b in self.bindings if b.get("api_token")), "") or GLOBAL_API_TOKEN
         if not token:
             return
         services = api_services(token)
@@ -493,8 +493,9 @@ class App:
             b = r["binding"]
             parts: list[str] = []
             ok = True
-            if b.get("api_token"):
-                accts = api_accounts(b["api_token"])
+            eff_token = b.get("api_token") or GLOBAL_API_TOKEN
+            if eff_token:
+                accts = api_accounts(eff_token)
                 match = next((a for a in accts if a.get("username") == b.get("ig_username")), None)
                 if match is None and accts:
                     match = accts[0]
