@@ -579,6 +579,16 @@ class App:
         self.status_var.set(f"Daemon {state}")
 
     def start_run(self) -> None:
+        try:
+            self._start_run_inner()
+        except Exception as exc:  # never fail silently on the UI thread
+            self._append(f"[start gagal] {exc!r}\n")
+            self.status_var.set(f"Gagal mulai: {exc}")
+            self._running = False
+            self.start_btn.configure(state="normal")
+            self.stop_btn.configure(state="disabled")
+
+    def _start_run_inner(self) -> None:
         if self._running:
             return
         try:
@@ -622,7 +632,7 @@ class App:
         self._session_mode = True
         self._session_deadline_ts = time.time() + session_hours * 3600
         sched = Scheduler(
-            self._log,
+            lambda text: self.log_queue.put(text),
             lambda s, label=None: self._sleep_poll(s, label=label),
             self._cancel.is_set,
             lambda: self._save_bindings(),
