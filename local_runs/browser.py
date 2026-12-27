@@ -155,10 +155,9 @@ def ensure_open(binds: list[dict], log, sleep_poll, is_cancelled, timeout_sec: i
                 "membuka profile default folder tersebut.\n")
         # The worker owns navigation via its OpenCLI session tab; don't open
         # a second landing/login window here.
-        # No landing page: the worker navigates its own OpenCLI session tab
-        # straight to the order URL. Opening the login page here only ever
-        # spawned a second, useless window.
-        args += ["--new-window", "about:blank"]
+        # No window/page at all: the worker's OpenCLI session tab will be the
+        # only tab. Chrome must still be launched so its extension connects —
+        # a bare launch with no URL argument opens no extra window here.
         log(f"Membuka Chrome untuk {b['name']} ({b['context']})...\n")
         try:
             subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
