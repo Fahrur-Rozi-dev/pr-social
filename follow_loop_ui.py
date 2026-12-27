@@ -82,7 +82,7 @@ class App:
         self.service_var = tk.StringVar()
         self.service_combo = ttk.Combobox(settings, textvariable=self.service_var, width=34)
         self.service_combo.pack(side="left", padx=(8, 0))
-        ttk.Label(settings, text="Jumlah task per akun:").pack(side="left", padx=(16, 0))
+        ttk.Label(settings, text="Jumlah selesai per akun:").pack(side="left", padx=(16, 0))
         self.count_var = tk.StringVar(value="1")
         ttk.Spinbox(settings, from_=1, to=1000, width=6,
                     textvariable=self.count_var).pack(side="left", padx=(8, 0))
@@ -93,8 +93,10 @@ class App:
         self.session_hours_var = tk.StringVar(value=str(SESSION_DEFAULT_HOURS))
         ttk.Spinbox(settings, from_=1, to=12, width=4,
                     textvariable=self.session_hours_var).pack(side="left", padx=(8, 0))
+        ttk.Label(settings, text="(PC lokal: maks 2 paralel)", foreground="gray").pack(side="left", padx=(8, 0))
 
-        acc_frame = ttk.LabelFrame(main, text="Pilih akun yang mau dijalankan (centang)")
+        self._bindings_label = ttk.LabelFrame(main, text="Pilih akun yang mau dijalankan (centang)")
+        acc_frame = self._bindings_label
         acc_frame.pack(fill="x", pady=(14, 0))
         self.rows_frame = ttk.Frame(acc_frame)
         self.rows_frame.pack(fill="x", padx=8, pady=8)
@@ -102,6 +104,8 @@ class App:
         acc_btns.pack(fill="x", padx=8, pady=(0, 8))
         ttk.Button(acc_btns, text="+ Tambah Akun", command=self._show_add_form).pack(side="left")
         ttk.Button(acc_btns, text="Muat Ulang Status", command=self._refresh_statuses).pack(side="left", padx=(8, 0))
+        self.selected_hint = ttk.Label(acc_btns, text="", foreground="gray")
+        self.selected_hint.pack(side="left", padx=(10, 0))
 
         self.form_frame = ttk.LabelFrame(main, text="Tambah / Edit Akun")
         self.form = ttk.Frame(self.form_frame)
@@ -160,13 +164,14 @@ class App:
 
         btn_row = ttk.Frame(main)
         btn_row.pack(fill="x", pady=(12, 0))
-        self.start_btn = ttk.Button(btn_row, text="Start Task", command=self.start_run)
+        self.start_btn = ttk.Button(btn_row, text="▶ Start Task", command=self.start_run)
         self.start_btn.pack(side="left", fill="x", expand=True)
-        self.stop_btn = ttk.Button(btn_row, text="Berhenti", command=self.stop_run, state="disabled")
+        self.stop_btn = ttk.Button(btn_row, text="■ Berhenti", command=self.stop_run, state="disabled")
         self.stop_btn.pack(side="left", padx=(8, 0))
 
-        self.status_var = tk.StringVar(value="Idle")
-        ttk.Label(main, textvariable=self.status_var).pack(anchor="w", pady=(8, 0))
+        self.status_var = tk.StringVar(value="Idle — pilih akun, klik Start Task")
+        tk.Label(main, textvariable=self.status_var,
+                 font=("TkDefaultFont", 10, "bold")).pack(anchor="w", pady=(8, 0))
         self.countdown_var = tk.StringVar(value="")
         tk.Label(main, textvariable=self.countdown_var,
                  font=("TkDefaultFont", 11, "bold"), foreground="#B45309").pack(anchor="w", pady=(2, 0))
@@ -175,11 +180,18 @@ class App:
         log_frame.pack(fill="both", expand=True, pady=(8, 0))
         self.log = scrolledtext.ScrolledText(log_frame, wrap="word", state="disabled",
                                              font=("Consolas", 10))
+        self.log.tag_configure("warn", foreground="#B45309")
+        self.log.tag_configure("error", foreground="#B91C1C")
+        self.log.tag_configure("ok", foreground="#047857")
         self.log.pack(fill="both", expand=True, padx=6, pady=6)
 
         self.bindings: list[dict] = self._load_bindings()
         self._refresh_dirs()
         self._rebuild_rows()
+        self._on_check_toggled()
+        self._bindings_label.configure(
+            text=f"Pilih akun yang mau dijalankan (centang) — {len(self.bindings)} binding tersimpan"
+        )
         self._append(f"App mulai — binding: {', '.join(b['name'] + '(' + b['context'] + ')' for b in self.bindings)} "
                      f"| log: {self._logfile.name}\n")
         self._log_pending_on_startup()
@@ -206,7 +218,7 @@ class App:
             var = tk.BooleanVar(value=checked)
             row = ttk.Frame(self.rows_frame)
             row.pack(fill="x", pady=2)
-            ttk.Checkbutton(row, text=b["name"], variable=var).pack(side="left")
+            ttk.Checkbutton(row, text=b["name"], variable=var, command=self._on_check_toggled).pack(side="left")
             sub = b["ig_username"] or b["context"]
             ttk.Label(row, text=f"@{sub}" if sub and not sub.startswith("@") else sub,
                       foreground="gray").pack(side="left", padx=(6, 0))
@@ -446,8 +458,16 @@ class App:
     def _append(self, text: str) -> None:
         if not text:
             return
+        lowered = text.lower()
+        tag = None
+        if any(k in lowered for k in ("suspended", "akun suspended", "gagal", "error", "tidak dapat order", "ditolak")):
+            tag = "error"
+        elif any(k in lowered for k in ("cooldown", "parkir", "tunggu", "sesi berakhir", "menunggu")):
+            tag = "warn"
+        elif any(k in lowered for k in ("terhubung", "ter-link", "terdaftar", "selesai", "check:", "thread mulai")):
+            tag = "ok"
         self.log.configure(state="normal")
-        self.log.insert("end", text)
+        self.log.insert("end", text, tag)
         self.log.see("end")
         self.log.configure(state="disabled")
         try:
@@ -515,6 +535,9 @@ class App:
             pass
         if self._running:
             self.root.after(100, self._poll_queue)
+            if not getattr(self, "_watchdog_scheduled", False):
+                self._watchdog_scheduled = True
+                self.root.after(1000, self._session_watchdog)
 
     # -- run control ---------------------------------------------------------
     def _set_keepalive(self, on: bool) -> None:
@@ -632,12 +655,21 @@ class App:
         if getattr(self, "_session_mode", False):
             left = int(self._session_deadline() - time.time())
             if left > 0:
-                self.countdown_var.set(f"⏳ sesi berakhir dalam {left // 3600}j {(left % 3600) // 60}m {left % 60}s")
+                self.countdown_var.set(
+                    f"⏳ sesi berakhir {time.strftime('%H:%M', time.localtime(self._session_deadline()))} — "
+                    f"sisa {left // 3600}j {(left % 3600) // 60}m {left % 60}s"
+                )
                 self.root.after(1000, self._session_watchdog)
                 return
             self._append("Sesi lokal berakhir — menyelesaikan yang sedang jalan, tidak menarik order baru.\n")
             self._session_deadline_ts = float("inf")
         self.root.after(1000, self._session_watchdog)
+
+    def _on_check_toggled(self) -> None:
+        n = len(self._selected_bindings())
+        self.selected_hint.configure(
+            text=f"{n} dipilih" + (f" — hanya {MAX_PARALLEL} pertama yang jalan paralel" if n > MAX_PARALLEL else "")
+        )
 
     def stop_run(self) -> None:
         if not self._running:
@@ -650,6 +682,7 @@ class App:
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         self._update_daemon_btn()
+        self._watchdog_scheduled = False
         self.status_var.set("Selesai" if not self._cancel.is_set() else "Berhenti")
         self.countdown_var.set("")
         self._append(f"[status: {self.status_var.get()}]\n")
