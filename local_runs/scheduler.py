@@ -87,8 +87,10 @@ class Scheduler:
         return time.time() >= self.session_deadline() - SESSION_END_GAP
 
     def cap_cooldown_to_session(self, seconds: int) -> int:
+        # Only shorten a cooldown to the session remainder; never inflate a
+        # short API wait into a park. The session-ended gate stops new pulls.
         left = int(self.session_deadline() - time.time())
-        return max(COOLDOWN_SWITCH + 1, min(int(seconds), max(left, 0)))
+        return min(int(seconds), max(left, 0))
 
     # -- pull ------------------------------------------------------------------
     def pull_single(self, token: str, service_id, ig: str, max_attempts: int = 3,
