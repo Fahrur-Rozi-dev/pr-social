@@ -381,19 +381,45 @@ class Scheduler:
             self._log(f"[{binding['name']}] thread error: {exc}\n")
 
     def runner_thread(self, selected: list[dict], count: int, service: dict, on_finish) -> None:
+        # MAX_PARALLEL is a running cap, not a startup cut: as each account
+        # finishes (target met / suspended / 20 failures), the next pending
+        # selected account takes the freed slot.
+        import queue
+        import threading
+
         try:
-            runnable = ([b for b in selected if not int(b.get("suspended") or 0)])[:MAX_PARALLEL]
-            if len(runnable) < len(selected):
-                self._log(f"Paralel dibatasi {MAX_PARALLEL}: {len(selected) - len(runnable)} akun tertunda\n")
-            threads = []
-            import threading
-            for b in runnable:
-                t = threading.Thread(target=self.account_thread,
-                                     args=(b, count, service, runnable), daemon=True)
-                threads.append(t)
-            for t in threads:
+            order = [b for b in selected if not int(b.get("suspended") or 0)]
+            if len(order) < len(selected):
+                self._log(f"{len(selected) - len(order)} akun suspended dilewati\n")
+            if not order:
+                return
+            self._log(f"Paralel maks {MAX_PARALLEL}: mengerjakan {len(order)} akun bergantian\n")
+            work: queue.Queue = queue.Queue()
+            for b in order:
+                work.put(b)
+            results: queue.Queue = queue.Queue()
+
+            def slot_worker() -> None:
+                while not self._is_cancelled():
+                    try:
+                        binding = work.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        # exec_binding resolution must search the FULL selected
+                        # list, not just whichever accounts currently hold slots.
+                        self.account_thread(binding, count, service, selected)
+                    finally:
+                        results.put(binding.get("name"))
+                        work.task_done()
+
+            slots = [
+                threading.Thread(target=slot_worker, daemon=True)
+                for _ in range(min(MAX_PARALLEL, len(order)))
+            ]
+            for t in slots:
                 t.start()
-            for t in threads:
+            for t in slots:
                 t.join()
         finally:
             on_finish()
