@@ -6,7 +6,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-from .browser import ensure_open, js_click_like, js_click_text, oc, snapshot
+from .browser import close_session, ensure_open, js_click_like, js_click_text, oc, snapshot
 from .config import (
     ACTION_DELAY_MAX,
     ACTION_DELAY_MIN,
@@ -316,6 +316,11 @@ class Scheduler:
         self._save_bindings()
 
     # -- per-account thread --------------------------------------------------------
+    def _close_worker_tab(self, binding: dict) -> None:
+        ctx = str(binding.get("context") or "")
+        if ctx:
+            close_session(ctx, "api-" + re.sub(r"[^A-Za-z0-9_-]", "-", ctx))
+
     def account_thread(self, binding: dict, count: int, service: dict, selected: list[dict]) -> None:
         unlimited = self._unlimited
         services = self._services_by_action or {str(service.get("action") or "follow").lower(): service}
@@ -379,6 +384,10 @@ class Scheduler:
                     break
         except Exception as exc:
             self._log(f"[{binding['name']}] thread error: {exc}\n")
+        finally:
+            # Slot is about to be handed to the next account: close this
+            # worker's tab so only the active workers' tabs stay open.
+            self._close_worker_tab(binding)
 
     def runner_thread(self, selected: list[dict], count: int, service: dict, on_finish) -> None:
         # MAX_PARALLEL is a running cap, not a startup cut: as each account

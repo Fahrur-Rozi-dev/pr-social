@@ -100,6 +100,14 @@ def oc(profile: str, *args: str, timeout: int = 30) -> dict:
     return run_opencli(["--profile", profile, "browser", *args], timeout=timeout)
 
 
+def close_session(profile: str, session: str) -> None:
+    """Release this worker's tab so the shared browser keeps no leftover tabs."""
+    try:
+        oc(profile, "close", "--session", session, timeout=20)
+    except Exception:
+        pass
+
+
 def snapshot(profile: str, session: str) -> str:
     r = oc(profile, "state", "--session", session)
     return r.get("data", {}).get("snapshot", "") if isinstance(r, dict) else ""
