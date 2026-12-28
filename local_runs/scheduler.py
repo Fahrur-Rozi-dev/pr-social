@@ -52,17 +52,19 @@ class Scheduler:
         if not raw:
             return 0.0
         try:
+            # Stored as local naive time ("%Y-%m-%d %H:%M:%S"); also accept
+            # ISO-with-zone values written by older builds.
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
+            if parsed.tzinfo is not None:
+                return parsed.timestamp()
             return parsed.timestamp()
         except Exception:
             return 0.0
 
     def set_cooldown(self, binding: dict, action: str, seconds: int) -> None:
         key = "follow_cooldown_until" if str(action).lower() == "follow" else "like_cooldown_until"
-        until = datetime.now(timezone.utc).timestamp() + max(0, int(seconds))
-        binding[key] = datetime.fromtimestamp(until, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        until = time.time() + max(0, int(seconds))
+        binding[key] = datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M:%S")
         self._save_bindings()
 
     def clear_cooldown(self, binding: dict, action: str) -> None:
@@ -72,6 +74,28 @@ class Scheduler:
 
     def is_cooling(self, binding: dict, action: str) -> bool:
         return self.cooldown_until(binding, action) > time.time()
+
+    def _cooldown_label(self, binding: dict) -> str:
+        now = time.time()
+        parts = []
+        for action in ("follow", "like"):
+            left = int(self.cooldown_until(binding, action) - now)
+            if left > 0:
+                parts.append(f"{action} {left // 3600}j {(left % 3600) // 60}m" if left >= 3600 else f"{action} {left}s")
+        return ", ".join(parts) or "tidak ada"
+
+    def prune_expired_cooldowns(self, binding: dict) -> None:
+        """Drop persisted cooldowns that have already elapsed (incl. the old
+        inflated 421s values from before the cap fix)."""
+        now = time.time()
+        changed = False
+        for action in ("follow", "like"):
+            key = "follow_cooldown_until" if action == "follow" else "like_cooldown_until"
+            if binding.get(key) and self.cooldown_until(binding, action) <= now:
+                binding[key] = ""
+                changed = True
+        if changed:
+            self._save_bindings()
 
     def mark_suspended(self, binding: dict, reason: str) -> None:
         binding["suspended"] = 1
@@ -221,6 +245,7 @@ class Scheduler:
     def run_account_once(self, binding: dict, service: dict, selected: list[dict]) -> str:
         name = binding["name"]
         action = str(service.get("action") or "follow").lower()
+        self.prune_expired_cooldowns(binding)
         token = self.effective_token(binding)
         if not token:
             self._log(f"[{name}] API key kosong, lewati (isi di Edit)\n")
@@ -251,6 +276,7 @@ class Scheduler:
             self._log(f"[{name}] username IG tidak diketahui, lewati\n")
             return "skip"
         if self.is_cooling(binding, action):
+            self._log(f"[{name}] {action} masih cooldown ({self._cooldown_label(binding)})\n")
             return "park"
         if self._session_mode and self.session_ended():
             return "park"
@@ -280,7 +306,7 @@ class Scheduler:
             self.pending.remove(order.get("order_id"))
             return "park"
         if not self.perform_action(exec_binding, order, service):
-            self._log(f"[{name}] eksekusi gagal, release assignment via /ignore...\n")
+            self._log(f"[{name}] eksekusi {action} gagal (lihat baris di atas), release assignment via /ignore...\n")
             ign = api_call(token, "GET", "/ignore",
                            {"order_id": order.get("order_id"), "account_identity": order_ig})
             self._log(f"  ignore: {json.dumps(ign, separators=(',', ':'))[:200]}\n")
@@ -352,9 +378,14 @@ class Scheduler:
                     break
                 if current is None:
                     if unlimited:
+                        self._log(
+                            f"[{binding['name']}] follow+like cooldown "
+                            f"({self._cooldown_label(binding)}) — menunggu\n"
+                        )
                         if not self._sleep_poll(5):
                             break
                         continue
+                    self._log(f"[{binding['name']}] aksi pilihan sedang cooldown, sesi ini tidak dikerjakan\n")
                     break
                 if not unlimited:
                     chosen = str(service.get("action") or "").lower()
