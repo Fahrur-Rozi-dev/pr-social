@@ -116,6 +116,11 @@ class Scheduler:
         left = int(self.session_deadline() - time.time())
         return min(int(seconds), max(left, 0))
 
+    def exceeds_local_limit(self, seconds: int) -> bool:
+        """Local-only rule: a cooldown longer than 2h ends this account's
+        process instead of parking it (the PC is only on for a few hours)."""
+        return int(seconds) > 7200
+
     # -- pull ------------------------------------------------------------------
     def pull_single(self, token: str, service_id, ig: str, max_attempts: int = 3,
                     action: str = "follow", binding: dict | None = None) -> dict | None:
@@ -147,8 +152,11 @@ class Scheduler:
                     if self._session_mode:
                         wait = self.cap_cooldown_to_session(wait)
                     self.set_cooldown(binding, action, wait)
+                if self.exceeds_local_limit(wait):
+                    self._log(f"  {err} {wait}s > 2 jam; matikan proses akun ini (hanya task {action} yang dipilih)\n")
+                    return "stop"
                 if wait > COOLDOWN_SWITCH:
-                    self._log(f"  {err} {wait}s > {COOLDOWN_SWITCH}s; parkir task {action}, pindah tugas lain\n")
+                    self._log(f"  {err} {wait}s > {COOLDOWN_SWITCH}s; parkir task {action}\n")
                     return None
                 if not self._sleep_poll(wait, label=f"Menunggu getOrder @{ig} jalan lagi"):
                     return None
@@ -284,6 +292,8 @@ class Scheduler:
         order = self.pull_single(token, service.get("service_id"), ig,
                                  max_attempts=5 if self._unlimited else 3,
                                  action=action, binding=binding)
+        if order == "stop":
+            return "stop"
         if order is None:
             self._log(f"[{name}] tidak dapat order {action} sekarang\n")
             return "park" if self.is_cooling(binding, action) else "retry"
@@ -329,6 +339,9 @@ class Scheduler:
             if self._session_mode:
                 wait = self.cap_cooldown_to_session(wait)
             self.set_cooldown(binding, action, wait)
+            if self.exceeds_local_limit(wait):
+                self._log(f"[{name}] {err} {wait}s > 2 jam; matikan proses akun ini\n")
+                return "stop"
         return "retry" if err in ("flood", "empty", "account_limit", "account_paused", "order_not_taken") else "skip"
 
     def after_follow_done(self, binding: dict) -> None:
@@ -350,47 +363,38 @@ class Scheduler:
             close_session(ctx, "api-" + re.sub(r"[^A-Za-z0-9_-]", "-", ctx))
 
     def account_thread(self, binding: dict, count: int, service: dict, selected: list[dict]) -> None:
+        # Local-only: the user picks exactly one service; no follow<->like switch.
         unlimited = self._unlimited
-        services = self._services_by_action or {str(service.get("action") or "follow").lower(): service}
+        chosen_action = str(service.get("action") or "follow").lower()
+        current = service
         failures = 0
         done = 0
         try:
             self._log(f"[{binding['name']}] thread mulai "
-                      f"({'unlimited' if unlimited else str(count) + ' task sukses'})\n")
+                      f"({chosen_action}; {'unlimited' if unlimited else str(count) + ' task sukses'})\n")
             while not self._is_cancelled():
                 if int(binding.get("suspended") or 0):
                     self._log(f"[{binding['name']}] berhenti: akun suspended\n")
                     break
                 if not unlimited and done >= count:
                     break
-                current = None
-                current_action = ""
-                for wanted in ("follow", "like"):
-                    svc = services.get(wanted)
-                    if svc is None:
-                        continue
-                    if self.is_cooling(binding, wanted):
-                        continue
-                    current, current_action = svc, wanted
-                    break
                 if self._session_mode and self.session_ended():
                     self._log(f"[{binding['name']}] sesi berakhir, berhenti menarik order baru\n")
                     break
-                if current is None:
-                    if unlimited:
+                if self.is_cooling(binding, chosen_action):
+                    left = int(self.cooldown_until(binding, chosen_action) - time.time())
+                    if self.exceeds_local_limit(left):
                         self._log(
-                            f"[{binding['name']}] follow+like cooldown "
-                            f"({self._cooldown_label(binding)}) — menunggu\n"
+                            f"[{binding['name']}] {chosen_action} cooldown {left}s > 2 jam; "
+                            f"matikan proses akun ini\n"
                         )
-                        if not self._sleep_poll(5):
-                            break
-                        continue
-                    self._log(f"[{binding['name']}] aksi pilihan sedang cooldown, sesi ini tidak dikerjakan\n")
-                    break
-                if not unlimited:
-                    chosen = str(service.get("action") or "").lower()
-                    if current_action != chosen:
                         break
+                    self._log(
+                        f"[{binding['name']}] {chosen_action} cooldown ({self._cooldown_label(binding)}) — menunggu\n"
+                    )
+                    if not self._sleep_poll(5):
+                        break
+                    continue
                 result = self.run_account_once(binding, current, selected)
                 if result == "done":
                     done += 1
@@ -401,6 +405,9 @@ class Scheduler:
                             break
                 elif result == "skip":
                     self._log(f"[{binding['name']}] dilewati (token/akun bermasalah)\n")
+                    break
+                elif result == "stop":
+                    self._log(f"[{binding['name']}] proses dimatikan: limit {chosen_action} lebih dari 2 jam\n")
                     break
                 elif result == "park":
                     if not self._sleep_poll(5):
